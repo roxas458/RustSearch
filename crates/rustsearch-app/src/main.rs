@@ -19,7 +19,12 @@ enum UiEvent {
     Volumes(HashMap<u64, String>),
     Status(String),
     IndexChanged,
+    TrayShow,
+    TrayExit,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Language { English, Russian }
 
 struct RustSearchApp {
     query: String,
@@ -30,6 +35,7 @@ struct RustSearchApp {
     pending_search: Option<Instant>,
     last_submitted_query: String,
     volume_roots: HashMap<u64, String>,
+    language: Language,
 }
 
 impl RustSearchApp {
@@ -43,6 +49,7 @@ impl RustSearchApp {
             pending_search: None,
             last_submitted_query: String::new(),
             volume_roots: HashMap::new(),
+            language: Language::English,
         }
     }
 }
@@ -55,6 +62,11 @@ impl eframe::App for RustSearchApp {
                 UiEvent::SearchResults(_, _) => {},
                 UiEvent::Volumes(volumes) => self.volume_roots = volumes,
                 UiEvent::Status(status) => self.status = status,
+                UiEvent::TrayShow => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                UiEvent::TrayExit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                 UiEvent::IndexChanged => {
                     if !self.query.trim().is_empty() {
                         self.last_submitted_query.clear();
@@ -68,6 +80,7 @@ impl eframe::App for RustSearchApp {
             ui.add_space(18.0);
             ui.horizontal(|ui| {
                 ui.heading("RustSearch");
+                if ui.small_button(match self.language { Language::English => "RU", Language::Russian => "EN" }).clicked() { self.language = match self.language { Language::English => Language::Russian, Language::Russian => Language::English }; }
                 ui.label(egui::RichText::new("0.1.0 DEV")
                     .small().color(egui::Color32::from_rgb(100, 170, 230)));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -75,13 +88,13 @@ impl eframe::App for RustSearchApp {
                 });
             });
             ui.add_space(6.0);
-            ui.label("Search indexed files and folders.");
+            ui.label(match self.language { Language::English => "Search indexed files and folders.", Language::Russian => "Поиск по проиндексированным файлам и папкам." });
             ui.add_space(14.0);
 
             let response = ui.add_sized(
                 [ui.available_width(), 42.0],
                 egui::TextEdit::singleline(&mut self.query)
-                    .hint_text("Search files…  name:report  path:Users\\Documents")
+                    .hint_text(match self.language { Language::English => "Search files…  name:report  path:Users\\Documents", Language::Russian => "Поиск файлов…  name:report  path:Users\\Documents" })
                     .font(egui::TextStyle::Heading),
             );
             if response.changed() {
@@ -120,28 +133,28 @@ impl eframe::App for RustSearchApp {
                 ui.vertical_centered(|ui| {
                     ui.add_space(46.0);
                     ui.label(egui::RichText::new("⌕").size(42.0).color(egui::Color32::GRAY));
-                    ui.heading("Search your indexed files");
-                    ui.label("The index is stored on disk and updated from the NTFS USN Journal.");
+                    ui.heading(match self.language { Language::English => "Search your indexed files", Language::Russian => "Поиск по вашим файлам" });
+                    ui.label(match self.language { Language::English => "The index is stored on disk and updated from the NTFS USN Journal.", Language::Russian => "Индекс хранится на диске и обновляется через журнал NTFS USN." });
                 });
             } else if self.results.is_empty() {
                 ui.vertical_centered(|ui| {
                     ui.add_space(30.0);
-                    ui.label("No matching files found.");
+                    ui.label(match self.language { Language::English => "No matching files found.", Language::Russian => "Совпадений не найдено." });
                 });
             } else {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     egui::Grid::new("search_results").striped(true).show(ui, |ui| {
-                        ui.strong("Name");
-                        ui.strong("Path");
-                        ui.strong("Volume");
-                                                ui.strong("Open");
+                        ui.strong(match self.language { Language::English => "Name", Language::Russian => "Имя" });
+                        ui.strong(match self.language { Language::English => "Path", Language::Russian => "Путь" });
+                        ui.strong(match self.language { Language::English => "Volume", Language::Russian => "Том" });
+                                                ui.strong(match self.language { Language::English => "Open", Language::Russian => "Открыть" });
                         ui.end_row();
                         for entry in &self.results {
                             let root = self.volume_roots.get(&entry.volume_id).cloned().unwrap_or_default();
                             let full_path = format!("{}\\{}", root.trim_end_matches('\\'), entry.path);
                             let name_response = ui.label(&entry.name).on_hover_text(format!("{}\nFRN: {:X}", full_path, entry.file_reference_number));
                             name_response.context_menu(|ui| {
-                                if ui.button("Open").clicked() {
+                                if ui.button(match self.language { Language::English => "Open", Language::Russian => "Открыть" }).clicked() {
                                     if entry.file_attributes & 0x10 != 0 {
                                         let _ = Command::new("explorer.exe").arg(&full_path).spawn();
                                     } else {
@@ -149,7 +162,7 @@ impl eframe::App for RustSearchApp {
                                     }
                                     ui.close_menu();
                                 }
-                                if ui.button("Open containing folder").clicked() {
+                                if ui.button(match self.language { Language::English => "Open containing folder", Language::Russian => "Открыть папку" }).clicked() {
                                     let folder = std::path::Path::new(&full_path)
                                         .parent()
                                         .map(std::path::Path::to_path_buf)
@@ -157,11 +170,11 @@ impl eframe::App for RustSearchApp {
                                     let _ = Command::new("explorer.exe").arg(folder).spawn();
                                     ui.close_menu();
                                 }
-                                if ui.button("Copy full path").clicked() {
+                                if ui.button(match self.language { Language::English => "Copy full path", Language::Russian => "Копировать путь" }).clicked() {
                                     ui.ctx().copy_text(full_path.clone());
                                     ui.close_menu();
                                 }
-                                if ui.button("Copy filename").clicked() {
+                                if ui.button(match self.language { Language::English => "Copy filename", Language::Russian => "Копировать имя" }).clicked() {
                                     ui.ctx().copy_text(entry.name.clone());
                                     ui.close_menu();
                                 }
@@ -184,7 +197,7 @@ impl eframe::App for RustSearchApp {
             ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                 ui.separator();
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("NTFS • Name, path and substring search").small().weak());
+                    ui.label(egui::RichText::new(match self.language { Language::English => "NTFS • Name, path and substring search", Language::Russian => "NTFS • Поиск по имени, пути и фрагменту" }).small().weak());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(egui::RichText::new("Windows 10 / 11").small().weak());
                     });
@@ -192,7 +205,11 @@ impl eframe::App for RustSearchApp {
             });
         });
 
-        ctx.request_repaint_after(Duration::from_millis(40));
+        if ctx.input(|input| input.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        ctx.request_repaint_after(Duration::from_millis(250));
     }
 }
 
@@ -435,6 +452,39 @@ fn main() -> eframe::Result<()> {
     let indexing_index = Arc::clone(&index);
     let indexing_events = event_tx.clone();
     thread::spawn(move || run_indexing(indexing_index, indexing_events));
+
+    let event_context = egui::Context::default();
+    #[cfg(windows)]
+    let _tray_icon = {
+        use tray_icon::{menu::{Menu, MenuItem, MenuEvent}, Icon, TrayIconBuilder};
+        let menu = Menu::new();
+        let show = MenuItem::new("Open RustSearch", true, None);
+        let exit = MenuItem::new("Exit", true, None);
+        let _ = menu.append(&show);
+        let _ = menu.append(&exit);
+        let show_id = show.id().clone();
+        let exit_id = exit.id().clone();
+        let tray_events = event_tx.clone();
+        let repaint = event_context.clone();
+        MenuEvent::set_event_handler(Some(move |event| {
+            if event.id == show_id { let _ = tray_events.send(UiEvent::TrayShow); }
+            if event.id == exit_id { let _ = tray_events.send(UiEvent::TrayExit); }
+            repaint.request_repaint();
+        }));
+        let mut rgba = vec![0u8; 16 * 16 * 4];
+        for y in 0..16 { for x in 0..16 {
+            let dx = x as i32 - 7; let dy = y as i32 - 7;
+            if dx * dx + dy * dy <= 42 {
+                let i = (y * 16 + x) * 4;
+                rgba[i..i+4].copy_from_slice(&[55, 145, 235, 255]);
+            }
+        }}
+        let icon = Icon::from_rgba(rgba, 16, 16).expect("valid tray icon");
+        match TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip("RustSearch").with_icon(icon).build() {
+            Ok(icon) => Some(icon),
+            Err(error) => { eprintln!("Cannot create system tray icon: {error}"); None }
+        }
+    };
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
