@@ -8,3 +8,4 @@ rust-version.workspace = true
 [dependencies]
 rustsearch-core = { path = "../rustsearch-core" }
 thiserror.workspace = true
+rayon.workspace = true
