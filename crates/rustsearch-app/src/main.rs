@@ -347,7 +347,6 @@ fn monitor_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
                 send(format!("{}: USN monitor reconnecting ({error})", volume.drive));
             }
         }
-    }
 }
 
 fn run_indexing(index: Arc<IndexStore>, events: mpsc::Sender<UiEvent>) {
