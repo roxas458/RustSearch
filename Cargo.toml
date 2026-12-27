@@ -6,7 +6,7 @@ members = ["crates/rustsearch-core", "crates/rustsearch-ntfs", "crates/rustsearc
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-rust-version = "1.81"
+rust-version = "1.85"
 repository = "https://github.com/roxas458/RustSearch"
 
 [workspace.dependencies]
