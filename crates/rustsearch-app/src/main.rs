@@ -19,6 +19,7 @@ enum UiEvent {
     Volumes(HashMap<u64, String>),
     Status(String),
     IndexChanged,
+    IndexCount(u64),
     IndexProgress(String, u64, bool),
     TrayShow,
     TrayExit,
@@ -36,6 +37,8 @@ struct RustSearchApp {
     results: Vec<IndexedEntry>,
     status: String,
     progress: HashMap<String, (u64, bool)>,
+    index_count: Option<u64>,
+    sort_dirty: bool,
     command_tx: mpsc::SyncSender<WorkerCommand>,
     event_rx: mpsc::Receiver<UiEvent>,
     pending_search: Option<Instant>,
@@ -58,6 +61,8 @@ impl RustSearchApp {
             results: Vec::new(),
             status: "Opening local index…".into(),
             progress: HashMap::new(),
+            index_count: None,
+            sort_dirty: true,
             command_tx,
             event_rx,
             pending_search: None,
@@ -79,9 +84,10 @@ impl eframe::App for RustSearchApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(event) = self.event_rx.try_recv() {
             match event {
-                UiEvent::SearchResults(query, results) if query == self.query => self.results = results,
+                UiEvent::SearchResults(query, results) if query == self.query => { self.results = results; self.sort_dirty = true; },
                 UiEvent::SearchResults(_, _) => {},
                 UiEvent::Volumes(volumes) => self.volume_roots = volumes,
+                UiEvent::IndexCount(count) => self.index_count = Some(count),
                 UiEvent::Status(status) => self.status = status,
                 UiEvent::IndexProgress(drive, count, complete) => { self.progress.insert(drive, (count, complete)); },
                 UiEvent::TrayShow => {
@@ -167,6 +173,9 @@ impl eframe::App for RustSearchApp {
                     Language::Russian => "Нет доступа к NTFS. Перезапустите RustSearch от имени администратора.",
                 }).color(egui::Color32::from_rgb(240, 170, 75)));
             }
+            if let Some(count) = self.index_count {
+                ui.label(match self.language { Language::English => format!("Indexed files and folders: {count}"), Language::Russian => format!("Всего файлов и папок в индексе: {count}") });
+            }
             for (drive, (count, complete)) in &self.progress {
                 ui.horizontal(|ui| {
                     if !complete { ui.spinner(); }
@@ -200,17 +209,20 @@ impl eframe::App for RustSearchApp {
                     let name_width = (width * self.name_fraction).max(130.0);
                     let path_width = (width - name_width - 155.0).max(150.0);
                     egui::Grid::new("search_results").striped(true).spacing([12.0, 7.0]).show(ui, |ui| {
-                        if ui.button(match self.language { Language::English => "Name", Language::Russian => "Имя" }).clicked() { self.sort_descending = self.sort_column == 0 && !self.sort_descending; self.sort_column = 0; }
-                        if ui.button(match self.language { Language::English => "Path", Language::Russian => "Путь" }).clicked() { self.sort_descending = self.sort_column == 1 && !self.sort_descending; self.sort_column = 1; }
-                        if ui.button(match self.language { Language::English => "Volume", Language::Russian => "Том" }).clicked() { self.sort_descending = self.sort_column == 2 && !self.sort_descending; self.sort_column = 2; }
+                        if ui.button(match self.language { Language::English => "Name", Language::Russian => "Имя" }).clicked() { self.sort_descending = self.sort_column == 0 && !self.sort_descending; self.sort_column = 0; self.sort_dirty = true; }
+                        if ui.button(match self.language { Language::English => "Path", Language::Russian => "Путь" }).clicked() { self.sort_descending = self.sort_column == 1 && !self.sort_descending; self.sort_column = 1; self.sort_dirty = true; }
+                        if ui.button(match self.language { Language::English => "Volume", Language::Russian => "Том" }).clicked() { self.sort_descending = self.sort_column == 2 && !self.sort_descending; self.sort_column = 2; self.sort_dirty = true; }
                                                 ui.strong(match self.language { Language::English => "Open", Language::Russian => "Открыть" });
                         ui.end_row();
                         let column = self.sort_column;
                         let descending = self.sort_descending;
+                        if self.sort_dirty {
                         self.results.sort_by(|a, b| {
                             let order = match column { 1 => a.path.cmp(&b.path), 2 => a.volume_id.cmp(&b.volume_id), _ => a.name.cmp(&b.name) };
                             if descending { order.reverse() } else { order }
                         });
+                        self.sort_dirty = false;
+                        }
                         for entry in &self.results {
                             let root = self.volume_roots.get(&entry.volume_id).cloned().unwrap_or_default();
                             let full_path = format!("{}\\{}", root.trim_end_matches('\\'), entry.path);
@@ -394,6 +406,7 @@ fn sync_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
                     cursor = next;
                     processed = processed.saturating_add(records.len() as u64);
                     let _ = events.send(UiEvent::IndexProgress(volume.drive.clone(), processed, page_completed));
+                    if let Ok(count) = index.entry_count() { let _ = events.send(UiEvent::IndexCount(count)); }
                     let _ = events.send(UiEvent::IndexChanged);
                     if page_completed {
                         checkpoint.mft_complete = true;
@@ -500,6 +513,7 @@ fn run_indexing(index: Arc<IndexStore>, events: mpsc::Sender<UiEvent>, shutdown:
             return;
         }
     };
+    if let Ok(count) = index.entry_count() { let _ = events.send(UiEvent::IndexCount(count)); }
     let roots = volumes.iter().map(|volume| (volume_key(volume), volume.drive.clone())).collect();
     let _ = events.send(UiEvent::Volumes(roots));
     if volumes.is_empty() {
@@ -519,6 +533,7 @@ fn run_indexing(index: Arc<IndexStore>, events: mpsc::Sender<UiEvent>, shutdown:
             monitor_volume(&index, volume, &events, &shutdown);
             sync_volume(&index, volume, &events, &shutdown);
         }
+        if let Ok(count) = index.entry_count() { let _ = events.send(UiEvent::IndexCount(count)); }
         for _ in 0..10 {
             if shutdown.load(Ordering::Acquire) { break; }
             thread::sleep(Duration::from_millis(50));
