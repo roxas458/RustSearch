@@ -81,6 +81,39 @@ pub enum NtfsError {
     Parse(#[from] super::UsnParseError),
 }
 
+#[derive(Default)]
+pub struct MixedJournalPage {
+    pub v2: Vec<crate::UsnRecordV2>,
+    pub v3: Vec<crate::UsnRecordV3>,
+    pub v4: Vec<crate::UsnRecordV4>,
+}
+impl MixedJournalPage {
+    pub fn len(&self) -> usize { self.v2.len() + self.v3.len() + self.v4.len() }
+}
+
+fn parse_mixed_page(output: &[u8], start_usn: i64) -> Result<(i64, MixedJournalPage), NtfsError> {
+    let mut page = MixedJournalPage::default();
+    if output.is_empty() { return Ok((start_usn, page)); }
+    if output.len() < 8 { return Err(NtfsError::MalformedBuffer); }
+    let next = i64::from_le_bytes(output[..8].try_into().unwrap());
+    let mut offset = 8;
+    while offset < output.len() {
+        let rest = &output[offset..];
+        if rest.len() < 8 { return Err(NtfsError::MalformedBuffer); }
+        let length = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+        if length < 8 || length > rest.len() { return Err(NtfsError::MalformedBuffer); }
+        let record = &rest[..length];
+        match u16::from_le_bytes([record[4], record[5]]) {
+            2 => page.v2.push(crate::parse_usn_record_v2(record)?),
+            3 => page.v3.push(crate::parse_usn_record_v3(record)?),
+            4 => page.v4.push(crate::parse_usn_record_v4(record)?),
+            _ => return Err(NtfsError::MalformedBuffer),
+        }
+        offset += length;
+    }
+    Ok((next, page))
+}
+
 #[cfg(windows)]
 mod win {
     use super::*;
@@ -470,7 +503,7 @@ mod win {
         reason_mask: u32,
         timeout_ms: u64,
         output: &mut [u8],
-    ) -> Result<(i64, Vec<crate::UsnRecordV2>), NtfsError> {
+    ) -> Result<(i64, MixedJournalPage), NtfsError> {
         let handle = open_volume(volume)?;
         let request = ReadUsnJournalDataV0 {
             start_usn,
@@ -487,21 +520,7 @@ mod win {
             std::mem::size_of::<ReadUsnJournalDataV0>() as u32,
             output,
         )?;
-        if returned == 0 { return Ok((start_usn, Vec::new())); }
-        if returned < 8 { return Err(NtfsError::MalformedBuffer); }
-        let next_usn = i64::from_le_bytes(output[0..8].try_into().map_err(|_| NtfsError::MalformedBuffer)?);
-        let mut records = Vec::new();
-        let mut offset = 8usize;
-        while offset + 8 <= returned {
-            let length = u32::from_le_bytes(output[offset..offset + 4].try_into().map_err(|_| NtfsError::MalformedBuffer)?) as usize;
-            if length < 8 || length > returned - offset { return Err(NtfsError::MalformedBuffer); }
-            let record = &output[offset..offset + length];
-            if record.len() >= 6 && u16::from_le_bytes([record[4], record[5]]) == 2 {
-                if let Ok(parsed) = crate::parse_usn_record_v2(record) { records.push(parsed); }
-            }
-            offset += length;
-        }
-        Ok((next_usn, records))
+        parse_mixed_page(output.get(..returned).ok_or(NtfsError::MalformedBuffer)?, start_usn)
     }
 
     pub fn read_journal_page(
@@ -510,7 +529,7 @@ mod win {
         start_usn: i64,
         reason_mask: u32,
         output: &mut [u8],
-    ) -> Result<(i64, Vec<crate::UsnRecordV2>), NtfsError> {
+    ) -> Result<(i64, MixedJournalPage), NtfsError> {
         let handle = open_volume(volume)?;
         let request = ReadUsnJournalDataV0 {
             start_usn,
@@ -527,28 +546,7 @@ mod win {
             std::mem::size_of::<ReadUsnJournalDataV0>() as u32,
             output,
         )?;
-        if returned == 0 {
-            return Ok((start_usn, Vec::new()));
-        }
-        if returned < 8 {
-            return Err(NtfsError::MalformedBuffer);
-        }
-        let next_usn = i64::from_le_bytes(output[0..8].try_into().map_err(|_| NtfsError::MalformedBuffer)?);
-        let mut records = Vec::new();
-        let mut offset = 8usize;
-        while offset < returned {
-            if returned - offset < 4 { break; }
-            let length = u32::from_le_bytes(output[offset..offset + 4].try_into().map_err(|_| NtfsError::MalformedBuffer)?) as usize;
-            if length < 8 || length > returned - offset { break; }
-            let record = &output[offset..offset + length];
-            if record.len() >= 6 && u16::from_le_bytes([record[4], record[5]]) == 2 {
-                if let Ok(parsed) = crate::parse_usn_record_v2(record) {
-                    records.push(parsed);
-                }
-            }
-            offset += length;
-        }
-        Ok((next_usn, records))
+        parse_mixed_page(output.get(..returned).ok_or(NtfsError::MalformedBuffer)?, start_usn)
     }
 }
 
@@ -600,7 +598,7 @@ pub fn wait_journal_page(
     _reason_mask: u32,
     _timeout_ms: u64,
     _output: &mut [u8],
-) -> Result<(i64, Vec<crate::UsnRecordV2>), NtfsError> {
+) -> Result<(i64, MixedJournalPage), NtfsError> {
     Err(NtfsError::UnsupportedPlatform)
 }
 
@@ -611,7 +609,7 @@ pub fn read_journal_page(
     _start_usn: i64,
     _reason_mask: u32,
     _output: &mut [u8],
-) -> Result<(i64, Vec<crate::UsnRecordV2>), NtfsError> {
+) -> Result<(i64, MixedJournalPage), NtfsError> {
     Err(NtfsError::UnsupportedPlatform)
 }
 
