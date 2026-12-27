@@ -89,10 +89,22 @@ impl eframe::App for RustSearchApp {
             }
             if self.pending_search.is_some_and(|deadline| Instant::now() >= deadline) {
                 if self.query != self.last_submitted_query {
-                    let _ = self.command_tx.try_send(WorkerCommand::Search(self.query.clone()));
-                    self.last_submitted_query = self.query.clone();
+                    match self.command_tx.try_send(WorkerCommand::Search(self.query.clone())) {
+                        Ok(()) => {
+                            self.last_submitted_query = self.query.clone();
+                            self.pending_search = None;
+                        }
+                        Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                            self.pending_search = Some(Instant::now() + Duration::from_millis(25));
+                            ui.ctx().request_repaint_after(Duration::from_millis(25));
+                        }
+                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                            self.pending_search = None;
+                        }
+                    }
+                } else {
+                    self.pending_search = None;
                 }
-                self.pending_search = None;
             }
 
             ui.add_space(10.0);
