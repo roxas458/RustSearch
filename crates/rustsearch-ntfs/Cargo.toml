@@ -8,5 +8,3 @@ rust-version.workspace = true
 [dependencies]
 rustsearch-core = { path = "../rustsearch-core" }
 thiserror.workspace = true
-
-[target.'cfg(windows)'.dependencies]
