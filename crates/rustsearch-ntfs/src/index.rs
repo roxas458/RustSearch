@@ -531,6 +531,58 @@ impl IndexStore {
         Ok(result)
     }
 
+    /// Search descendants using bounded depth-first traversal in a single read snapshot.
+    pub fn search_subtree(&self, volume_id: u64, root: FileReferenceNumber,
+        query: &str, limit: usize) -> io::Result<Vec<UnifiedEntry>> {
+        let mut results = Vec::with_capacity(limit.min(256));
+        if limit == 0 { return Ok(results); }
+        let read = self.db.begin_read().map_err(db_error)?;
+        let parents = read.open_table(UNIFIED_PARENTS).map_err(db_error)?;
+        let entries = read.open_table(MIGRATED).map_err(db_error)?;
+        let needle = query.replace('/', "\\").to_lowercase();
+        let mut stack = vec![(root, None::<u128>, String::new())];
+        let mut active = std::collections::HashSet::new();
+        active.insert(root);
+        while let Some((parent, after, path)) = stack.last_mut() {
+            let prefix = Self::key128(volume_id, *parent);
+            let mut lower = prefix.to_vec();
+            let mut upper = prefix.to_vec();
+            upper.extend_from_slice(&u128::MAX.to_be_bytes());
+            let next = if *after == Some(u128::MAX) { None } else {
+                lower.extend_from_slice(&after.map_or(0, |v| v + 1).to_be_bytes());
+                parents.range(lower.as_slice()..=upper.as_slice()).map_err(db_error)?.next().transpose().map_err(db_error)?
+            };
+            let Some((key, _)) = next else {
+                active.remove(parent);
+                stack.pop();
+                continue;
+            };
+            let bytes = key.value();
+            if bytes.len() != 40 { return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid parent posting")); }
+            let child = u128::from_be_bytes(bytes[24..].try_into().unwrap());
+            *after = Some(child);
+            if active.contains(&child) { continue; }
+            let child_key = Self::key128(volume_id, child);
+            let row = entries.get(child_key.as_slice()).map_err(db_error)?
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "dangling parent posting"))?;
+            let entry = UnifiedEntry::decode(volume_id, child, row.value())?;
+            if entry.parent_file_reference_number != *parent {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "inconsistent parent posting"));
+            }
+            let child_path = if path.is_empty() { entry.name.clone() } else { format!("{}\\{}", path, entry.name) };
+            let directory = entry.file_attributes & 0x10 != 0;
+            if child_path.to_lowercase().contains(&needle) {
+                results.push(entry);
+                if results.len() >= limit { break; }
+            }
+            if directory {
+                active.insert(child);
+                stack.push((child, None, child_path));
+            }
+        }
+        Ok(results)
+    }
+
     /// Search the unified index without truncating file identifiers.
     pub fn search_unified(&self, query: &str, limit: usize) -> io::Result<Vec<(UnifiedEntry, String)>> {
         let query = query.trim().replace('/', "\\").to_lowercase();
