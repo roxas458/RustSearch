@@ -578,7 +578,11 @@ impl IndexStore {
                         return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated V4 extent row"));
                     }
                     let old_usn = i64::from_le_bytes(old_bytes[16..24].try_into().unwrap());
-                    if record.usn <= old_usn { continue; }
+                    if record.usn < old_usn { continue; }
+                    if record.usn == old_usn && old_bytes.len() >= 40 {
+                        let remaining = u32::from_le_bytes(old_bytes[32..36].try_into().unwrap());
+                        if record.remaining_extents >= remaining { continue; }
+                    }
                 }
                 let mut value = Vec::with_capacity(40 + record.extents.len() * 16);
                 value.extend_from_slice(&record.parent_file_reference_number.to_le_bytes());
@@ -590,6 +594,19 @@ impl IndexStore {
                 for extent in &record.extents {
                     value.extend_from_slice(&extent.offset.to_le_bytes());
                     value.extend_from_slice(&extent.length.to_le_bytes());
+                }
+                let previous = extents.get(key.as_slice()).map_err(db_error)?.map(|v| v.value().to_vec());
+                if let Some(old) = previous {
+                    if old.len() >= 40 && i64::from_le_bytes(old[16..24].try_into().unwrap()) == record.usn {
+                        let old_count = u32::from_le_bytes(old[36..40].try_into().unwrap());
+                        if old.len().checked_sub(40) != (old_count as usize).checked_mul(16) {
+                            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid stored extents"));
+                        }
+                        let count = old_count.checked_add(record.extents.len() as u32)
+                            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "extent count overflow"))?;
+                        value[36..40].copy_from_slice(&count.to_le_bytes());
+                        value.splice(40..40, old[40..].iter().copied());
+                    }
                 }
                 extents.insert(key.as_slice(), value.as_slice()).map_err(db_error)?;
             }
