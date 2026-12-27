@@ -1,3 +1,4 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod shell_icons;
 mod branding;
 use eframe::egui;
@@ -861,7 +862,26 @@ fn cancel_worker_io(worker: &thread::JoinHandle<()>) {
     }
 }
 
+fn wait_for_index(index: &std::sync::OnceLock<Result<Arc<IndexStore>, String>>, shutdown: &AtomicBool) -> Option<Arc<IndexStore>> {
+    while !shutdown.load(Ordering::Acquire) {
+        if let Some(result) = index.get() { return result.as_ref().ok().cloned(); }
+        thread::sleep(Duration::from_millis(50));
+    }
+    None
+}
+
 fn main() -> eframe::Result<()> {
+    let result = run_app();
+    #[cfg(windows)]
+    if let Err(error) = &result {
+        let message: Vec<u16> = format!("RustSearch: {error}").encode_utf16().chain(Some(0)).collect();
+        let title: Vec<u16> = "RustSearch".encode_utf16().chain(Some(0)).collect();
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(std::ptr::null_mut(), message.as_ptr(), title.as_ptr(), windows_sys::Win32::UI::WindowsAndMessaging::MB_OK | windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONERROR); }
+    }
+    result
+}
+
+fn run_app() -> eframe::Result<()> {
     #[cfg(windows)]
     match ensure_elevated() {
         Ok(true) => return Ok(()),
@@ -875,19 +895,22 @@ fn main() -> eframe::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).ok();
     }
-    let index = match IndexStore::open(&path) {
-        Ok(index) => Arc::new(index),
-        Err(error) => {
-            eprintln!("Cannot open RustSearch index: {error}");
-            return Err(eframe::Error::AppCreation(Box::new(error)));
-        }
-    };
+    let index = Arc::new(std::sync::OnceLock::<Result<Arc<IndexStore>, String>>::new());
 
     let (command_tx, command_rx) = mpsc::sync_channel::<WorkerCommand>(1);
     let (event_tx, event_rx) = mpsc::channel::<UiEvent>();
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let generation = Arc::new(AtomicU64::new(0));
+    let init_index = Arc::clone(&index);
+    let init_events = event_tx.clone();
+    let _ = event_tx.send(UiEvent::Status("Opening index database…".into()));
+    let initializer = thread::spawn(move || {
+        let result = IndexStore::open(&path).map(Arc::new).map_err(|error| format!("Cannot open RustSearch index: {error}"));
+        let message = match &result { Ok(_) => "Index database ready.".to_owned(), Err(error) => error.clone() };
+        let _ = init_index.set(result);
+        let _ = init_events.send(UiEvent::Status(message));
+    });
     let search_generation = Arc::clone(&generation);
     let metadata_generation = Arc::clone(&generation);
     let search_shutdown = Arc::clone(&shutdown);
@@ -953,6 +976,7 @@ fn main() -> eframe::Result<()> {
         if com_initialized { unsafe { windows_sys::Win32::System::Com::CoUninitialize(); } }
     });
     let search_worker = thread::spawn(move || {
+        let Some(search_index) = wait_for_index(&search_index, &search_shutdown) else { return; };
         while !search_shutdown.load(Ordering::Acquire) {
             let command = match command_rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(command) => command,
@@ -985,7 +1009,11 @@ fn main() -> eframe::Result<()> {
     let indexing_index = Arc::clone(&index);
     let indexing_events = event_tx.clone();
     let indexing_shutdown = Arc::clone(&shutdown);
-    let indexing_worker = thread::spawn(move || run_indexing(indexing_index, indexing_events, indexing_shutdown));
+    let indexing_worker = thread::spawn(move || {
+        if let Some(index) = wait_for_index(&indexing_index, &indexing_shutdown) {
+            run_indexing(index, indexing_events, indexing_shutdown);
+        }
+    });
 
     let event_context = Arc::new(Mutex::new(None::<egui::Context>));
     #[cfg(windows)]
@@ -1050,6 +1078,7 @@ fn main() -> eframe::Result<()> {
     if search_worker.is_finished() { let _ = search_worker.join(); }
     if indexing_worker.is_finished() { let _ = indexing_worker.join(); }
     if metadata_worker.is_finished() { let _ = metadata_worker.join(); }
+    if initializer.is_finished() { let _ = initializer.join(); }
     result
 }
 
