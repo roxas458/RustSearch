@@ -27,6 +27,7 @@ pub struct NtfsVolume {
     /// Volume device path, e.g. "\\\\.\\C:".
     pub device_path: String,
     pub filesystem: String,
+    pub serial_number: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -196,12 +197,13 @@ mod win {
             }
 
             let mut filesystem = [0u16; 32];
+            let mut serial_number = 0u32;
             let ok = unsafe {
                 GetVolumeInformationW(
                     root.as_ptr(),
                     null_mut(),
                     0,
-                    null_mut(),
+                    &mut serial_number,
                     null_mut(),
                     null_mut(),
                     filesystem.as_mut_ptr(),
@@ -221,6 +223,7 @@ mod win {
                 drive: drive.clone(),
                 device_path: format!("\\\\.\\{drive}"),
                 filesystem: fs,
+                serial_number,
             });
         }
         Ok(volumes)
