@@ -6,7 +6,7 @@ use rustsearch_ntfs::{
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, atomic::{AtomicBool, Ordering}};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -38,10 +38,11 @@ struct RustSearchApp {
     language: Language,
     exit_requested: bool,
     tray_available: bool,
+    shutdown: Arc<AtomicBool>,
 }
 
 impl RustSearchApp {
-    fn new(command_tx: mpsc::SyncSender<WorkerCommand>, event_rx: mpsc::Receiver<UiEvent>, tray_available: bool) -> Self {
+    fn new(command_tx: mpsc::SyncSender<WorkerCommand>, event_rx: mpsc::Receiver<UiEvent>, tray_available: bool, shutdown: Arc<AtomicBool>) -> Self {
         Self {
             query: String::new(),
             results: Vec::new(),
@@ -54,8 +55,13 @@ impl RustSearchApp {
             language: load_language(),
             exit_requested: false,
             tray_available,
+            shutdown,
         }
     }
+}
+
+impl Drop for RustSearchApp {
+    fn drop(&mut self) { self.shutdown.store(true, Ordering::Release); }
 }
 
 impl eframe::App for RustSearchApp {
@@ -72,6 +78,7 @@ impl eframe::App for RustSearchApp {
                 }
                 UiEvent::TrayExit => {
                     self.exit_requested = true;
+                    self.shutdown.store(true, Ordering::Release);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 },
                 UiEvent::IndexChanged => {
@@ -251,7 +258,8 @@ fn database_path() -> PathBuf {
 }
 
 fn sync_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
-    events: &mpsc::Sender<UiEvent>) {
+    events: &mpsc::Sender<UiEvent>, shutdown: &AtomicBool) {
+    if shutdown.load(Ordering::Acquire) { return; }
     let volume_id = volume_key(volume);
     let send = |message: String| { let _ = events.send(UiEvent::Status(message)); };
     let journal = match query_journal(volume) {
@@ -304,6 +312,7 @@ fn sync_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
             high_usn: snapshot_usn,
         };
         loop {
+            if shutdown.load(Ordering::Acquire) { return; }
             match enumerate_mft_page(volume, cursor) {
                 Ok((records, next, page_completed)) => {
                     checkpoint.next_file_reference_number = next.next_file_reference_number;
@@ -351,7 +360,7 @@ fn sync_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
     if checkpoint.last_usn < current.next_usn {
         let mut start_usn = checkpoint.last_usn;
         let mut buffer = vec![0u8; 1024 * 1024];
-        while start_usn < current.next_usn {
+        while start_usn < current.next_usn && !shutdown.load(Ordering::Acquire) {
             match read_journal_page(volume, current, start_usn, u32::MAX, &mut buffer) {
                 Ok((next_usn, records)) if next_usn > start_usn => {
                     checkpoint.last_usn = next_usn;
@@ -407,7 +416,7 @@ fn monitor_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
         }
 }
 
-fn run_indexing(index: Arc<IndexStore>, events: mpsc::Sender<UiEvent>) {
+fn run_indexing(index: Arc<IndexStore>, events: mpsc::Sender<UiEvent>, shutdown: Arc<AtomicBool>) {
     let volumes = match discover_volumes() {
         Ok(volumes) => volumes,
         Err(error) => {
@@ -423,16 +432,17 @@ fn run_indexing(index: Arc<IndexStore>, events: mpsc::Sender<UiEvent>) {
     }
 
     for volume in &volumes {
-        sync_volume(&index, volume, &events);
+        sync_volume(&index, volume, &events, &shutdown);
     }
     let _ = events.send(UiEvent::Status("Index synchronized. Waiting for native NTFS change notifications…".into()));
     // Each volume uses a blocking USN Journal read with a bounded timeout.
     // The timeout lets the worker rotate across mounted volumes without polling
     // the filesystem or consuming a CPU core while the machine is idle.
-    loop {
+    while !shutdown.load(Ordering::Acquire) {
         for volume in &volumes {
-            monitor_volume(&index, volume, &events);
-            sync_volume(&index, volume, &events);
+            if shutdown.load(Ordering::Acquire) { break; }
+            monitor_volume(&index, volume, &events, &shutdown);
+            sync_volume(&index, volume, &events, &shutdown);
         }
         thread::sleep(Duration::from_millis(100));
     }
@@ -456,10 +466,13 @@ fn main() -> eframe::Result<()> {
     let (command_tx, command_rx) = mpsc::sync_channel::<WorkerCommand>(1);
     let (event_tx, event_rx) = mpsc::channel::<UiEvent>();
 
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let search_shutdown = Arc::clone(&shutdown);
     let search_index = Arc::clone(&index);
     let search_events = event_tx.clone();
     thread::spawn(move || {
         while let Ok(command) = command_rx.recv() {
+            if search_shutdown.load(Ordering::Acquire) { break; }
             match command {
                 WorkerCommand::Search(query) => {
                     let result = search_index.search(&query, 500);
@@ -474,7 +487,8 @@ fn main() -> eframe::Result<()> {
 
     let indexing_index = Arc::clone(&index);
     let indexing_events = event_tx.clone();
-    thread::spawn(move || run_indexing(indexing_index, indexing_events));
+    let indexing_shutdown = Arc::clone(&shutdown);
+    thread::spawn(move || run_indexing(indexing_index, indexing_events, indexing_shutdown));
 
     let event_context = Arc::new(Mutex::new(None::<egui::Context>));
     #[cfg(windows)]
@@ -526,7 +540,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |creation_context| {
             if let Ok(mut context) = event_context.lock() { *context = Some(creation_context.egui_ctx.clone()); }
-            Ok(Box::new(RustSearchApp::new(command_tx, event_rx, tray_available)))
+            Ok(Box::new(RustSearchApp::new(command_tx, event_rx, tray_available, shutdown)))
         }),
     )
 }
