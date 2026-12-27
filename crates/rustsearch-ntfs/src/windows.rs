@@ -5,7 +5,6 @@
 //! can persist the returned checkpoint and resume without retaining the MFT
 //! in memory.
 
-use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use thiserror::Error;
 
@@ -110,7 +109,7 @@ mod win {
     }
 
     #[link(name = "kernel32")]
-    unsafe extern "system" {
+    extern "system" {
         fn GetLogicalDrives() -> u32;
         fn GetDriveTypeW(root_path: *const u16) -> u32;
         fn GetVolumeInformationW(
@@ -307,7 +306,7 @@ mod win {
         mut on_record: F,
     ) -> Result<EnumerationStats, NtfsError>
     where
-        F: FnMut(super::UsnRecordV2) -> ControlFlow<()>,
+        F: FnMut(super::UsnRecordV2),
     {
         let handle = open_volume(volume)?;
         let mut records_seen = 0u64;
@@ -369,15 +368,7 @@ mod win {
                     match super::parse_usn_record_v2(record) {
                         Ok(parsed) => {
                             records_seen += 1;
-                            if let ControlFlow::Break(()) = on_record(parsed) {
-                                checkpoint.next_file_reference_number = next_frn;
-                                return Ok(EnumerationStats {
-                                    records_seen,
-                                    records_skipped,
-                                    next: checkpoint,
-                                    completed: false,
-                                });
-                            }
+                            on_record(parsed);
                         }
                         Err(_) => records_skipped += 1,
                     }
@@ -463,7 +454,7 @@ pub fn enumerate_mft<F>(
     _on_record: F,
 ) -> Result<EnumerationStats, NtfsError>
 where
-    F: FnMut(super::UsnRecordV2) -> ControlFlow<()>,
+    F: FnMut(super::UsnRecordV2),
 {
     Ok(EnumerationStats {
         records_seen: 0,
