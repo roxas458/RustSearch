@@ -287,12 +287,14 @@ impl eframe::App for RustSearchApp {
                     ui.horizontal(|ui| {
                         for (column, label) in headers.iter().enumerate() {
                             let arrow = if self.sort_column as usize == column { if self.sort_descending { " ↓" } else { " ↑" } } else { "" };
-                            if ui.add_sized([self.column_widths[column], 26.0], egui::Button::new(format!("{label}{arrow}"))).clicked() {
+                            let width = self.column_widths[column];
+                            let response = ui.add_sized([width - 10.0 - ui.spacing().item_spacing.x, 26.0], egui::Button::new(format!("{label}{arrow}")));
+                            if response.clicked() {
                                 self.sort_descending = self.sort_column as usize == column && !self.sort_descending;
                                 self.sort_column = column as u8; self.sort_dirty = true;
                             }
-                            if column + 1 < headers.len() {
-                                let grip = ui.add_sized([7.0, 26.0], egui::Label::new("⋮").sense(egui::Sense::drag()).selectable(false));
+                            {
+                                let grip = ui.add_sized([10.0, 26.0], egui::Label::new("⋮").sense(egui::Sense::drag()).selectable(false));
                                 if grip.dragged() {
                                     self.column_widths[column] = (self.column_widths[column] + ctx.input(|i| i.pointer.delta().x)).clamp(70.0, 700.0);
                                     ctx.request_repaint();
@@ -914,7 +916,11 @@ fn main() -> eframe::Result<()> {
                 let Some(root) = roots.get(&entry.volume_id) else { continue; };
                 let path = format!("{}\\{}", root.trim_end_matches('\\'), entry.path.trim_start_matches('\\'));
                 if icons.len() < shell_icons::CACHE_LIMIT && !icons.contains_key(&path) {
-                    if let Some(pixels) = icon_cache.get_path(&path) { icons.insert(path.clone(), pixels); }
+                    let kind = file_kind_key(entry);
+                    let pixels = if kind == "exe" || kind == "ico" {
+                        icon_cache.get_path(&path).or_else(|| icon_cache.get(&kind))
+                    } else { icon_cache.get(&kind) };
+                    if let Some(pixels) = pixels { icons.insert(path.clone(), pixels); }
                 }
                 if let Some((usn, loaded, cached)) = metadata_cache.get(&key) {
                     if *usn == entry.usn && loaded.elapsed() < Duration::from_secs(5) {
