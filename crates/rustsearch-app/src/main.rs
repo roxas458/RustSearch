@@ -1,6 +1,6 @@
 use eframe::egui;
 use rustsearch_ntfs::{
-    discover_volumes, enumerate_mft_page, query_journal, read_journal_page,
+    discover_volumes, enumerate_mft_page, query_journal, read_journal_page, wait_journal_page,
     IndexCheckpoint, IndexStore, IndexedEntry,
 };
 use std::collections::HashMap;
@@ -314,6 +314,45 @@ fn sync_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
     }
 }
 
+fn monitor_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
+    events: &mpsc::Sender<UiEvent>) {
+    let volume_id = volume_key(volume);
+    let send = |message: String| { let _ = events.send(UiEvent::Status(message)); };
+    let mut buffer = vec![0u8; 256 * 1024];
+    loop {
+        let journal = match query_journal(volume) {
+            Ok(journal) => journal,
+            Err(error) => { send(format!("{}: USN monitor reconnecting ({error})", volume.drive)); thread::sleep(Duration::from_secs(2)); continue; }
+        };
+        let mut checkpoint = match index.checkpoint(volume_id) {
+            Ok(Some(checkpoint)) if checkpoint.mft_complete => checkpoint,
+            _ => { send(format!("{}: index checkpoint unavailable; returning to synchronization.", volume.drive)); return; }
+        };
+        if checkpoint.journal_id != journal.journal_id
+            || checkpoint.last_usn < journal.lowest_valid_usn
+            || checkpoint.last_usn > journal.next_usn {
+            send(format!("{}: USN journal changed; monitor requires index recovery.", volume.drive));
+            return;
+        }
+        match wait_journal_page(volume, journal, checkpoint.last_usn, u32::MAX, 1_000, &mut buffer) {
+            Ok((next_usn, records)) if next_usn > checkpoint.last_usn => {
+                checkpoint.last_usn = next_usn;
+                if let Err(error) = index.apply_usn_page(volume_id, &records, checkpoint) {
+                    send(format!("{}: live index update failed ({error})", volume.drive));
+                    thread::sleep(Duration::from_secs(1));
+                } else {
+                    send(format!("{}: index live • {} change records", volume.drive, records.len()));
+                }
+            }
+            Ok(_) => {}
+            Err(error) => {
+                send(format!("{}: USN monitor reconnecting ({error})", volume.drive));
+                thread::sleep(Duration::from_secs(1));
+            }
+        }
+    }
+}
+
 fn run_indexing(index: Arc<IndexStore>, events: mpsc::Sender<UiEvent>) {
     let volumes = match discover_volumes() {
         Ok(volumes) => volumes,
@@ -329,13 +368,18 @@ fn run_indexing(index: Arc<IndexStore>, events: mpsc::Sender<UiEvent>) {
         return;
     }
 
+    for volume in &volumes {
+        sync_volume(&index, volume, &events);
+    }
+    let _ = events.send(UiEvent::Status("Index synchronized. Waiting for native NTFS change notifications…".into()));
+    // Each volume uses a blocking USN Journal read with a bounded timeout.
+    // The timeout lets the worker rotate across mounted volumes without polling
+    // the filesystem or consuming a CPU core while the machine is idle.
     loop {
         for volume in &volumes {
+            monitor_volume(&index, volume, &events);
             sync_volume(&index, volume, &events);
         }
-        let _ = events.send(UiEvent::Status("Index up to date. Monitoring NTFS changes…".into()));
-        // USN Journal is checked periodically; no full directory polling.
-        thread::sleep(Duration::from_secs(3));
     }
 }
 
