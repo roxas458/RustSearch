@@ -269,7 +269,7 @@ fn sync_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
             match enumerate_mft_page(volume, cursor) {
                 Ok((records, next, page_completed)) => {
                     checkpoint.next_file_reference_number = next.next_file_reference_number;
-                    if let Err(error) = index.apply_usn_page(volume_id, &records, checkpoint) {
+                    if let Err(error) = index.apply_mixed_page(volume_id, &records.v2, &records.v3, &records.v4, checkpoint) {
                         send(format!("{}: MFT page write failed ({error})", volume.drive));
                         return;
                     }
@@ -396,6 +396,7 @@ fn run_indexing(index: Arc<IndexStore>, events: mpsc::Sender<UiEvent>) {
             monitor_volume(&index, volume, &events);
             sync_volume(&index, volume, &events);
         }
+        thread::sleep(Duration::from_millis(100));
     }
 }
 
