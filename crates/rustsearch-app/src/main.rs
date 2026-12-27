@@ -1,7 +1,7 @@
 use eframe::egui;
 use rustsearch_ntfs::{
     discover_volumes, enumerate_mft_page, query_journal, read_journal_page,
-    IndexCheckpoint, IndexStore, IndexedEntry, JournalState,
+    IndexCheckpoint, IndexStore, IndexedEntry,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -178,58 +178,76 @@ fn sync_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
         Err(error) => { send(format!("{}: journal unavailable ({error})", volume.drive)); return; }
     };
 
-    let state = match index.journal_state(volume_id, journal) {
-        Ok(state) => state,
-        Err(error) => { send(format!("{}: index check failed ({error})", volume.drive)); return; }
-    };
-
-    if state == JournalState::FullRescanRequired {
-        send(format!("Indexing {}…", volume.drive));
-        if let Err(error) = index.clear_volume(volume_id) {
-            send(format!("{}: cannot reset stale index ({error})", volume.drive));
+    let saved = match index.checkpoint(volume_id) {
+        Ok(saved) => saved,
+        Err(error) => {
+            send(format!("{}: checkpoint read failed ({error})", volume.drive));
             return;
         }
+    };
 
-        let mut cursor = rustsearch_ntfs::EnumerationCheckpoint::from_journal(journal);
-        let mut completed = false;
+    let resumable = saved.filter(|checkpoint| {
+        checkpoint.journal_id == journal.journal_id
+            && checkpoint.last_usn >= journal.lowest_valid_usn
+            && checkpoint.last_usn <= journal.next_usn
+    });
+
+    let mut baseline = match resumable {
+        Some(checkpoint) if checkpoint.mft_complete => None,
+        Some(checkpoint) => Some(checkpoint),
+        None => {
+            send(format!("Building index for {}…", volume.drive));
+            if let Err(error) = index.clear_volume(volume_id) {
+                send(format!("{}: cannot reset stale index ({error})", volume.drive));
+                return;
+            }
+            let initial = IndexCheckpoint {
+                journal_id: journal.journal_id,
+                last_usn: journal.next_usn,
+                next_file_reference_number: 0,
+                mft_complete: false,
+            };
+            if let Err(error) = index.apply_usn_page(volume_id, &[], initial) {
+                send(format!("{}: cannot initialize index ({error})", volume.drive));
+                return;
+            }
+            Some(initial)
+        }
+    };
+
+    if let Some(mut checkpoint) = baseline.take() {
+        let snapshot_usn = checkpoint.last_usn;
+        let mut cursor = rustsearch_ntfs::EnumerationCheckpoint {
+            next_file_reference_number: checkpoint.next_file_reference_number,
+            low_usn: 0,
+            high_usn: snapshot_usn,
+        };
         loop {
             match enumerate_mft_page(volume, cursor) {
                 Ok((records, next, page_completed)) => {
-                    let checkpoint = IndexCheckpoint {
-                        journal_id: journal.journal_id,
-                        last_usn: journal.next_usn,
-                        next_file_reference_number: next.next_file_reference_number,
-                        mft_complete: false,
-                    };
+                    checkpoint.next_file_reference_number = next.next_file_reference_number;
                     if let Err(error) = index.apply_usn_page(volume_id, &records, checkpoint) {
                         send(format!("{}: MFT page write failed ({error})", volume.drive));
                         return;
                     }
                     cursor = next;
                     if page_completed {
-                        let complete_checkpoint = IndexCheckpoint {
-                            mft_complete: true,
-                            ..checkpoint
-                        };
-                        if let Err(error) = index.apply_usn_page(volume_id, &[], complete_checkpoint) {
+                        checkpoint.mft_complete = true;
+                        if let Err(error) = index.apply_usn_page(volume_id, &[], checkpoint) {
                             send(format!("{}: cannot finalize initial index ({error})", volume.drive));
                             return;
                         }
-                        completed = true;
                         break;
                     }
-                    // Yield between bounded MFT pages so the foreground app
-                    // remains responsive and the background worker does not
-                    // continuously occupy a CPU core.
+                    // Yield between bounded MFT pages to keep CPU usage modest.
                     thread::sleep(Duration::from_millis(2));
                 }
                 Err(error) => {
-                    send(format!("{}: MFT enumeration stopped ({error})", volume.drive));
+                    send(format!("{}: MFT enumeration stopped ({error}); progress saved.", volume.drive));
                     return;
                 }
             }
         }
-        if !completed { return; }
     }
 
     let current = match query_journal(volume) {
