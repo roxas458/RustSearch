@@ -121,9 +121,9 @@ impl eframe::App for RustSearchApp {
                         for entry in &self.results {
                             ui.label(&entry.name);
                             ui.label(&entry.path);
-                            ui.label(format!("{:08X}", entry.volume_id));
-                            ui.label(format!("{:X}", entry.file_reference_number));
                             let root = self.volume_roots.get(&entry.volume_id).cloned().unwrap_or_default();
+                            ui.label(if root.is_empty() { format!("{:08X}", entry.volume_id) } else { root.clone() });
+                            ui.label(format!("{:X}", entry.file_reference_number));
                             let full_path = format!("{}\\{}", root.trim_end_matches('\\'), entry.path);
                             if ui.small_button("Open").clicked() && !root.is_empty() {
                                 if entry.file_attributes & 0x10 != 0 {
