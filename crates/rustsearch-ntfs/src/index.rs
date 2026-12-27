@@ -439,6 +439,28 @@ mod tests {
     }
 
     #[test]
+    fn contains_query_finds_middle_of_filename() {
+        let path = temp_path();
+        let _ = fs::remove_file(&path);
+        let index = IndexStore::open(&path).unwrap();
+        let record = UsnRecordV2 {
+            file_reference_number: 500,
+            parent_file_reference_number: 2,
+            usn: 7,
+            timestamp: 0,
+            reason: 0x100,
+            file_attributes: 0,
+            file_name: "AnnualReport2026.pdf".into(),
+        };
+        index.apply_usn_page(12, &[record], IndexCheckpoint::default()).unwrap();
+        let results = index.search("contains:report", 10).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].name, "AnnualReport2026.pdf");
+        drop(index);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
     fn delete_removes_primary_and_secondary_rows() {
         let path = temp_path();
         let _ = fs::remove_file(&path);
