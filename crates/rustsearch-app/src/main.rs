@@ -37,10 +37,11 @@ struct RustSearchApp {
     volume_roots: HashMap<u64, String>,
     language: Language,
     exit_requested: bool,
+    tray_available: bool,
 }
 
 impl RustSearchApp {
-    fn new(command_tx: mpsc::SyncSender<WorkerCommand>, event_rx: mpsc::Receiver<UiEvent>) -> Self {
+    fn new(command_tx: mpsc::SyncSender<WorkerCommand>, event_rx: mpsc::Receiver<UiEvent>, tray_available: bool) -> Self {
         Self {
             query: String::new(),
             results: Vec::new(),
@@ -50,8 +51,9 @@ impl RustSearchApp {
             pending_search: None,
             last_submitted_query: String::new(),
             volume_roots: HashMap::new(),
-            language: Language::English,
+            language: load_language(),
             exit_requested: false,
+            tray_available,
         }
     }
 }
@@ -85,7 +87,7 @@ impl eframe::App for RustSearchApp {
             ui.add_space(18.0);
             ui.horizontal(|ui| {
                 ui.heading("RustSearch");
-                if ui.small_button(match self.language { Language::English => "RU", Language::Russian => "EN" }).clicked() { self.language = match self.language { Language::English => Language::Russian, Language::Russian => Language::English }; }
+                if ui.small_button(match self.language { Language::English => "RU", Language::Russian => "EN" }).clicked() { self.language = match self.language { Language::English => Language::Russian, Language::Russian => Language::English }; save_language(self.language); }
                 ui.label(egui::RichText::new("0.1.0 DEV")
                     .small().color(egui::Color32::from_rgb(100, 170, 230)));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -129,7 +131,7 @@ impl eframe::App for RustSearchApp {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(&self.status).small().weak());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new(if self.results.len() == 500 { "500+ results (limit reached)".to_owned() } else { format!("{} results", self.results.len()) }).small().weak());
+                    ui.label(egui::RichText::new(match (self.language, self.results.len()) { (Language::Russian, 500) => "500 результатов (достигнут лимит)".to_owned(), (Language::English, 500) => "500 results (limit reached)".to_owned(), (Language::Russian, n) => format!("Результатов: {n}"), (Language::English, n) => format!("Results: {n}") }).small().weak());
                 });
             });
             ui.separator();
@@ -186,7 +188,7 @@ impl eframe::App for RustSearchApp {
                             });
                             ui.add(egui::Label::new(&entry.path).truncate()).on_hover_text(&full_path);
                             ui.label(if root.is_empty() { format!("{:08X}", entry.volume_id) } else { root.clone() });
-                            if ui.small_button("Open").clicked() && !root.is_empty() {
+                            if ui.small_button(match self.language { Language::English => "Open", Language::Russian => "Открыть" }).clicked() && !root.is_empty() {
                                 if entry.file_attributes & 0x10 != 0 {
                                     let _ = Command::new("explorer.exe").arg(&full_path).spawn();
                                 } else {
@@ -211,7 +213,7 @@ impl eframe::App for RustSearchApp {
         });
 
         #[cfg(windows)]
-        if ctx.input(|input| input.viewport().close_requested()) && !self.exit_requested {
+        if ctx.input(|input| input.viewport().close_requested()) && !self.exit_requested && self.tray_available {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
@@ -224,6 +226,21 @@ fn volume_key(volume: &rustsearch_ntfs::NtfsVolume) -> u64 {
     // letter so simultaneously mounted volumes cannot overwrite each other's
     // FRN/checkpoint namespace.
     ((volume.serial_number as u64) << 8) | volume.drive.as_bytes().first().copied().unwrap_or(0) as u64
+}
+
+fn load_language() -> Language {
+    match std::fs::read_to_string(database_path().with_file_name("language.txt")) {
+        Ok(value) if value.trim() == "ru" => Language::Russian,
+        _ => Language::English,
+    }
+}
+
+fn save_language(language: Language) {
+    let path = database_path().with_file_name("language.txt");
+    let value = match language { Language::English => "en", Language::Russian => "ru" };
+    if let Err(error) = std::fs::write(path, value) {
+        eprintln!("Cannot save language: {error}");
+    }
 }
 
 fn database_path() -> PathBuf {
@@ -492,6 +509,10 @@ fn main() -> eframe::Result<()> {
         }
     };
 
+    #[cfg(windows)]
+    let tray_available = _tray_icon.is_some();
+    #[cfg(not(windows))]
+    let tray_available = false;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("RustSearch")
@@ -505,7 +526,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |creation_context| {
             if let Ok(mut context) = event_context.lock() { *context = Some(creation_context.egui_ctx.clone()); }
-            Ok(Box::new(RustSearchApp::new(command_tx, event_rx)))
+            Ok(Box::new(RustSearchApp::new(command_tx, event_rx, tray_available)))
         }),
     )
 }
