@@ -209,51 +209,82 @@ impl IndexStore {
         }
     }
 
-    /// Prefix lookup traverses only the matching range in the on-disk B-tree.
+    /// Search by filename prefix or by a path/name substring.
+    /// Filename-prefix queries use the secondary B-tree range. Queries that
+    /// contain a path separator use a bounded-memory scan and resolve paths
+    /// lazily from parent FRNs.
     pub fn search(&self, query: &str, limit: usize) -> io::Result<Vec<IndexedEntry>> {
-        let prefix = query.trim().to_lowercase();
-        if prefix.is_empty() || limit == 0 { return Ok(Vec::new()); }
-        let mut lower = prefix.as_bytes().to_vec();
-        lower.push(0);
-        let mut upper = prefix.as_bytes().to_vec();
-        upper.push(0xff);
+        let query = query.trim().replace('/', "\\").to_lowercase();
+        if query.is_empty() || limit == 0 { return Ok(Vec::new()); }
 
         let read = self.db.begin_read().map_err(db_error)?;
         let names = read.open_table(NAMES).map_err(db_error)?;
         let entries = read.open_table(ENTRIES).map_err(db_error)?;
         let mut results = Vec::with_capacity(limit.min(256));
-        for item in names.range(lower.as_slice()..upper.as_slice()).map_err(db_error)? {
-            let (name_key, _) = item.map_err(db_error)?;
-            let key = name_key.value();
-            if key.len() < 17 { continue; }
-            let split = key.len() - 16;
-            let volume_id = u64::from_be_bytes(key[split..split + 8].try_into().unwrap());
-            let frn = u64::from_be_bytes(key[split + 8..].try_into().unwrap());
-            let entry_key = Self::key(volume_id, frn);
-            if let Some(value) = entries.get(entry_key.as_slice()).map_err(db_error)? {
-                let mut entry = Self::decode(volume_id, frn, value.value())?;
-                let mut current = frn;
-                let mut visited = std::collections::HashSet::new();
-                let mut parts = Vec::new();
-                for _ in 0..128 {
-                    if !visited.insert(current) { break; }
-                    let parent_key = Self::key(volume_id, current);
-                    let Some(parent_value) = entries.get(parent_key.as_slice()).map_err(db_error)? else { break; };
-                    let parent = Self::decode(volume_id, current, parent_value.value())?;
-                    if !parent.name.is_empty() && parent.parent_file_reference_number != current {
-                        parts.push(parent.name);
-                    }
-                    if parent.parent_file_reference_number == current { break; }
-                    current = parent.parent_file_reference_number;
+
+        let path_query = query.contains('\\');
+        let mut lower = query.as_bytes().to_vec();
+        lower.push(0);
+        let mut upper = query.as_bytes().to_vec();
+        upper.push(0xff);
+
+        if !path_query {
+            for item in names.range(lower.as_slice()..upper.as_slice()).map_err(db_error)? {
+                let (name_key, _) = item.map_err(db_error)?;
+                if let Some(entry) = Self::entry_from_name_key(&entries, name_key.value())? {
+                    results.push(entry);
+                    if results.len() >= limit { break; }
                 }
-                parts.reverse();
-                entry.path = parts.join("\\");
-                results.push(entry);
-                if results.len() >= limit { break; }
+            }
+        } else {
+            // Path queries are less frequent. Iterate the on-disk name index
+            // without materializing the catalogue, resolve each candidate's
+            // parent chain, and retain only matches.
+            for item in names.iter().map_err(db_error)? {
+                let (name_key, _) = item.map_err(db_error)?;
+                if let Some(entry) = Self::entry_from_name_key(&entries, name_key.value())? {
+                    if entry.path.to_lowercase().contains(&query) {
+                        results.push(entry);
+                        if results.len() >= limit { break; }
+                    }
+                }
             }
         }
         Ok(results)
     }
+
+    fn entry_from_name_key(
+        entries: &redb::ReadOnlyTable<&[u8], &[u8]>,
+        key: &[u8],
+    ) -> io::Result<Option<IndexedEntry>> {
+        if key.len() < 17 { return Ok(None); }
+        let split = key.len() - 16;
+        let volume_id = u64::from_be_bytes(key[split..split + 8].try_into().unwrap());
+        let frn = u64::from_be_bytes(key[split + 8..].try_into().unwrap());
+        let entry_key = Self::key(volume_id, frn);
+        let Some(value) = entries.get(entry_key.as_slice()).map_err(db_error)? else {
+            return Ok(None);
+        };
+        let mut entry = Self::decode(volume_id, frn, value.value())?;
+        let mut current = frn;
+        let mut visited = std::collections::HashSet::new();
+        let mut parts = Vec::new();
+        for _ in 0..128 {
+            if !visited.insert(current) { break; }
+            let parent_key = Self::key(volume_id, current);
+            let Some(parent_value) = entries.get(parent_key.as_slice()).map_err(db_error)? else { break; };
+            let parent = Self::decode(volume_id, current, parent_value.value())?;
+            if !parent.name.is_empty() && parent.parent_file_reference_number != current {
+                parts.push(parent.name);
+            }
+            if parent.parent_file_reference_number == current { break; }
+            current = parent.parent_file_reference_number;
+        }
+        parts.reverse();
+        entry.path = parts.join("\\");
+        Ok(Some(entry))
+    }
+
 }
 
 fn db_error(error: impl std::fmt::Display) -> io::Error {
