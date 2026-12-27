@@ -498,7 +498,7 @@ impl IndexStore {
                 let key = Self::key128(volume, parent);
                 let Some(row) = entries.get(key.as_slice()).map_err(db_error)? else { break; };
                 let ancestor = UnifiedEntry::decode(volume, parent, row.value())?;
-                if !ancestor.name.is_empty() && ancestor.parent_file_reference_number != parent {
+                if !ancestor.name.is_empty() && ancestor.name != "." {
                     parts.push(ancestor.name);
                 }
                 parent = ancestor.parent_file_reference_number;
@@ -854,9 +854,9 @@ mod tests {
         };
         index.apply_usn_page(9, &[directory, subdirectory, file], IndexCheckpoint::default()).unwrap();
         let results = index.search("path:users/documents", 10).unwrap();
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].name, "Report.pdf");
-        assert_eq!(results[0].path, "Users\\Documents\\Report.pdf");
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().any(|entry| entry.name == "Documents" && entry.path == "Users\\Documents"));
+        assert!(results.iter().any(|entry| entry.name == "Report.pdf" && entry.path == "Users\\Documents\\Report.pdf"));
         drop(index);
         let _ = fs::remove_file(path);
     }
@@ -879,9 +879,12 @@ mod tests {
         };
         index.apply_v3_records(12, &[record]).unwrap();
         let read = index.db.begin_read().unwrap();
-        let table = read.open_table(ENTRIES_128).unwrap();
+        let table = read.open_table(MIGRATED).unwrap();
         let key = IndexStore::key128(12, frn);
         assert!(table.get(key.as_slice()).unwrap().is_some());
+        let results = index.search("LargeVolume", 10).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].file_reference_number, frn);
         drop(table);
         drop(read);
         drop(index);
