@@ -28,7 +28,7 @@ RustSearch is an open-source Rust desktop application aiming for instant filenam
 
 - USN_RECORD_V3/V4 are not implemented yet; unsupported record versions are skipped.
 - Search currently uses case-insensitive filename-prefix matching, not arbitrary substring or content search.
-- Search currently supports filename prefixes only; substring matching, drive-letter labels, and open-in-Explorer actions remain to be integrated.
+- Drive-letter labels and open-in-Explorer actions remain to be integrated.
 - Non-drive-letter NTFS mount points and removable/non-fixed volumes are not enumerated.
 - Journal rollover triggers a rebuild on the next synchronization pass; a full recovery UX is still needed.
 - Access to raw NTFS volume metadata may require running with suitable Windows permissions.
