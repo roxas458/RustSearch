@@ -12,29 +12,29 @@ RustSearch is an open-source Rust desktop application aiming for instant filenam
 - Paged `FSCTL_ENUM_USN_DATA` MFT enumeration.
 - `FSCTL_QUERY_USN_JOURNAL` and `FSCTL_READ_USN_JOURNAL` access.
 - Bounds-checked USN_RECORD_V2 parsing and Unicode filename support.
-- Transactional redb storage: primary file-reference table, filename-prefix B-tree, trigram postings, and per-volume checkpoints.
+- Transactional redb storage: primary file-reference table, filename-prefix B-tree, trigram postings, path-component postings, and per-volume checkpoints.
 - Lazy path reconstruction from parent file references; full paths are not duplicated for every row.
 - Atomic application of each USN page together with its cursor.
 - Create/update, delete, and paired rename-new-name handling with stale secondary-key removal.
 - Journal ID and lowest-valid-USN checks to detect rollover and request a safe rebuild.
 - Persistent MFT-completion marker and next-FRN cursor so interrupted first scans resume from their last committed page after restart.
 - Case-insensitive filename-prefix search through an on-disk B-tree range.
-- `name:` prefix, `contains:` filename-substring, and `path:` substring query modes. Filename substring lookup uses an on-disk trigram posting table; path lookup remains a bounded-memory scan with lazy parent-FRN resolution.
+- `name:` prefix, `contains:` filename-substring, and `path:` query modes. Filename substring lookup uses an on-disk trigram posting table; path lookup narrows candidates by the final component using an on-disk posting table, then verifies the reconstructed path lazily.
 - GUI search results connected to the live index, with asynchronous queries, resolved relative paths, drive-letter labels, Explorer open/select actions, and result context menus for copying names and paths.
-- Background MFT indexing and native blocking USN Journal change waits, separate from the GUI thread.
+- Background MFT indexing and native blocking USN Journal change waits, separate from the GUI thread.\n- Active GUI search is automatically resubmitted after a committed live USN update.
 - Debounced GUI search, bounded one-slot command queue, and asynchronous result delivery to avoid accumulating stale queries.
 - Bounded two-thread Rayon pool and short pauses between MFT pages.
 
 ## Current limitations
 
 - USN_RECORD_V3/V4 are not implemented yet; unsupported record versions are skipped.
-- Filename search is prefix-based; arbitrary filename substring matching and file-content search are not implemented.
-- `path:` currently scans the on-disk name index and resolves paths per candidate. It is memory-bounded but slower than the filename-prefix B-tree path; a dedicated path-component index is a future optimization.
+- File-content search is not implemented. Filename prefix and substring queries are supported.
+- Path postings currently index each entry name as a component, not a fully materialized ancestor-to-descendant inverted map. Queries are narrowed by their final component and then verified against lazily reconstructed paths; broad directory queries may not yet return every descendant.
 - Non-drive-letter NTFS mount points and removable/non-fixed volumes are not enumerated.
 - Journal rollover triggers a rebuild on the next synchronization pass; a full recovery UX is still needed.
 - Access to raw NTFS volume metadata may require running with suitable Windows permissions.
 - Live synchronization uses blocking `FSCTL_READ_USN_JOURNAL` requests with a one-second timeout and `bytes_to_wait_for`, rotating across mounted volumes without fixed-interval filesystem polling.
-- A dedicated path-component postings index remains future work; `path:` still uses a bounded-memory scan.
+- Parent-directory rename correctness relies on lazy FRN path reconstruction; descendant path postings are not yet fully denormalized.
 - No performance claims are made until manual Windows measurements are completed.
 
 ## Architecture
