@@ -267,7 +267,12 @@ impl eframe::App for RustSearchApp {
             if self.query.trim().is_empty() {
                 ui.vertical_centered(|ui| {
                     ui.add_space(46.0);
-                    ui.label(egui::RichText::new("⌕").size(42.0).color(egui::Color32::GRAY));
+                    let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(48.0, 48.0), egui::Sense::hover());
+                    let painter = ui.painter();
+                    let center = icon_rect.center() - egui::vec2(3.0, 3.0);
+                    let stroke = egui::Stroke::new(2.2, ui.visuals().weak_text_color());
+                    painter.circle_stroke(center, 12.0, stroke);
+                    painter.line_segment([center + egui::vec2(9.0, 9.0), center + egui::vec2(18.0, 18.0)], stroke);
                     ui.heading(match self.language { Language::English => "Search your indexed files", Language::Russian => "Поиск по вашим файлам" });
                     ui.label(match self.language { Language::English => "The index is stored on disk and updated from the NTFS USN Journal.", Language::Russian => "Индекс хранится на диске и обновляется через журнал NTFS USN." });
                 });
