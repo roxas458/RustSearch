@@ -266,7 +266,7 @@ mod tests {
     use std::fs;
 
     fn temp_path() -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("rustsearch-redb-{}.db", std::process::id()))
+        std::env::temp_dir().join(format!("rustsearch-redb-{}-{}.db", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()))
     }
 
     #[test]
