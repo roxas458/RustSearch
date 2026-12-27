@@ -476,7 +476,7 @@ mod win {
             start_usn,
             reason_mask,
             return_only_on_close: 0,
-            timeout: timeout_ms.saturating_mul(1_000),
+            timeout: timeout_ms,
             bytes_to_wait_for: 1,
             journal_id: journal.journal_id,
         };
