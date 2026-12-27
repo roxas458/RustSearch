@@ -17,6 +17,7 @@ const CHECKPOINTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("checkpo
 pub type FileReferenceNumber = u128;
 const SCHEMA: TableDefinition<&str, u64> = TableDefinition::new("schema_metadata");
 const MIGRATED: TableDefinition<&[u8], &[u8]> = TableDefinition::new("unified_entries_v1");
+const UNIFIED_CHECKPOINTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("unified_checkpoints_v1");
 const UNIFIED_PARENTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("unified_parents_v1");
 const UNIFIED_TOMBSTONES: TableDefinition<&[u8], i64> = TableDefinition::new("unified_tombstones_v1");
 const MIGRATED_GRAMS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("unified_grams_v1");
@@ -286,6 +287,7 @@ impl IndexStore {
         write.delete_table(MIGRATED_NAMES).map_err(db_error)?;
         write.delete_table(MIGRATED_GRAMS).map_err(db_error)?;
         write.delete_table(UNIFIED_PARENTS).map_err(db_error)?;
+        write.delete_table(UNIFIED_CHECKPOINTS).map_err(db_error)?;
         write.delete_table(UNIFIED_TOMBSTONES).map_err(db_error)?;
         write.commit().map_err(db_error)?;
         Ok(())
@@ -294,6 +296,17 @@ impl IndexStore {
     /// Apply named events to the staging index in one transaction.
     /// The caller must not treat this as advancing the live journal cursor.
     pub fn apply_unified_records(&self, records: &[UnifiedEntry]) -> io::Result<()> {
+        self.apply_unified_batch(records, None)
+    }
+
+    pub fn apply_unified_page(&self, volume_id: u64, records: &[UnifiedEntry], checkpoint: IndexCheckpoint) -> io::Result<()> {
+        if records.iter().any(|r| r.volume_id != volume_id) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "mixed-volume journal page"));
+        }
+        self.apply_unified_batch(records, Some((volume_id, checkpoint)))
+    }
+
+    fn apply_unified_batch(&self, records: &[UnifiedEntry], checkpoint: Option<(u64, IndexCheckpoint)>) -> io::Result<()> {
         let write = self.db.begin_write().map_err(db_error)?;
         {
             let mut entries = write.open_table(MIGRATED).map_err(db_error)?;
@@ -342,6 +355,23 @@ impl IndexStore {
                     tombstones.remove(key.as_slice()).map_err(db_error)?;
                 }
             }
+        }
+        if let Some((volume_id, checkpoint)) = checkpoint {
+            let mut cursors = write.open_table(UNIFIED_CHECKPOINTS).map_err(db_error)?;
+            let key = volume_id.to_be_bytes();
+            if let Some(previous) = cursors.get(key.as_slice()).map_err(db_error)? {
+                let p = previous.value();
+                if p.len() != 25 || u64::from_le_bytes(p[..8].try_into().unwrap()) != checkpoint.journal_id
+                    || i64::from_le_bytes(p[8..16].try_into().unwrap()) > checkpoint.last_usn {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "journal changed or cursor regressed"));
+                }
+            }
+            let mut bytes = Vec::with_capacity(25);
+            bytes.extend_from_slice(&checkpoint.journal_id.to_le_bytes());
+            bytes.extend_from_slice(&checkpoint.last_usn.to_le_bytes());
+            bytes.extend_from_slice(&checkpoint.next_file_reference_number.to_le_bytes());
+            bytes.push(u8::from(checkpoint.mft_complete));
+            cursors.insert(key.as_slice(), bytes.as_slice()).map_err(db_error)?;
         }
         write.commit().map_err(db_error)?;
         Ok(())
