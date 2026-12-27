@@ -597,6 +597,34 @@ impl IndexStore {
             else if query.contains('\\') { (2, query.as_str()) }
             else { (0, query.as_str()) };
         if needle.is_empty() { return Ok(results); }
+        // Explicit scoped queries use the parent index rather than scanning names.
+        // Syntax: subtree:<volume-id>:<decimal-frn>:<relative-path>
+        if let Some(scope) = query.strip_prefix("subtree:") {
+            let mut fields = scope.splitn(3, ':');
+            let volume = fields.next().and_then(|v| v.parse::<u64>().ok());
+            let root = fields.next().and_then(|v| v.parse::<u128>().ok());
+            let filter = fields.next().unwrap_or("");
+            let (Some(volume), Some(root)) = (volume, root) else {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid subtree scope"));
+            };
+            let scoped = self.search_subtree(volume, root, filter, limit)?;
+            for entry in scoped {
+                let mut parts = vec![entry.name.clone()];
+                let mut visited = std::collections::HashSet::new();
+                visited.insert(entry.file_reference_number);
+                let mut parent = entry.parent_file_reference_number;
+                while visited.insert(parent) {
+                    let key = Self::key128(volume, parent);
+                    let Some(row) = entries.get(key.as_slice()).map_err(db_error)? else { break; };
+                    let ancestor = UnifiedEntry::decode(volume, parent, row.value())?;
+                    if !ancestor.name.is_empty() && ancestor.name != "." { parts.push(ancestor.name); }
+                    parent = ancestor.parent_file_reference_number;
+                }
+                parts.reverse();
+                results.push((entry, parts.join("\\")));
+            }
+            return Ok(results);
+        }
         let grams = read.open_table(MIGRATED_GRAMS).map_err(db_error)?;
         let query_grams = Self::grams(needle);
         // Select the least frequent sampled trigram instead of always using the
