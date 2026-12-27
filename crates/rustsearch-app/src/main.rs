@@ -10,12 +10,18 @@ use std::sync::{mpsc, Arc, Mutex, atomic::{AtomicBool, Ordering}};
 use std::thread;
 use std::time::{Duration, Instant};
 
+struct FileDetails {
+    size: Option<u64>,
+    modified: Option<String>,
+}
+
 enum WorkerCommand {
     Search(String),
 }
 
 enum UiEvent {
     SearchResults(String, Vec<IndexedEntry>),
+    Metadata(String, HashMap<(u64, u128), FileDetails>),
     Volumes(HashMap<u64, String>),
     Status(String),
     IndexChanged,
@@ -35,6 +41,7 @@ struct RustSearchApp {
     sort_column: u8,
     sort_descending: bool,
     results: Vec<IndexedEntry>,
+    details: HashMap<(u64, u128), FileDetails>,
     status: String,
     progress: HashMap<String, (u64, bool)>,
     index_count: Option<u64>,
@@ -59,6 +66,7 @@ impl RustSearchApp {
             sort_column: 0,
             sort_descending: false,
             results: Vec::new(),
+            details: HashMap::new(),
             status: "Opening local index…".into(),
             progress: HashMap::new(),
             index_count: None,
@@ -84,8 +92,10 @@ impl eframe::App for RustSearchApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(event) = self.event_rx.try_recv() {
             match event {
-                UiEvent::SearchResults(query, results) if query == self.query => { self.results = results; self.sort_dirty = true; },
+                UiEvent::SearchResults(query, results) if query == self.query => { self.results = results; self.details.clear(); self.sort_dirty = true; },
                 UiEvent::SearchResults(_, _) => {},
+                UiEvent::Metadata(query, details) if query == self.query => self.details = details,
+                UiEvent::Metadata(_, _) => {},
                 UiEvent::Volumes(volumes) => self.volume_roots = volumes,
                 UiEvent::IndexCount(count) => self.index_count = Some(count),
                 UiEvent::Status(status) => self.status = status,
@@ -207,12 +217,15 @@ impl eframe::App for RustSearchApp {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     let width = ui.available_width();
                     let name_width = (width * self.name_fraction).max(130.0);
-                    let path_width = (width - name_width - 155.0).max(150.0);
+                    let path_width = (width - name_width - 490.0).max(150.0);
                     egui::Grid::new("search_results").striped(true).spacing([12.0, 7.0]).show(ui, |ui| {
                         if ui.button(match self.language { Language::English => "Name", Language::Russian => "Имя" }).clicked() { self.sort_descending = self.sort_column == 0 && !self.sort_descending; self.sort_column = 0; self.sort_dirty = true; }
                         if ui.button(match self.language { Language::English => "Path", Language::Russian => "Путь" }).clicked() { self.sort_descending = self.sort_column == 1 && !self.sort_descending; self.sort_column = 1; self.sort_dirty = true; }
                         if ui.button(match self.language { Language::English => "Volume", Language::Russian => "Том" }).clicked() { self.sort_descending = self.sort_column == 2 && !self.sort_descending; self.sort_column = 2; self.sort_dirty = true; }
-                                                ui.strong(match self.language { Language::English => "Open", Language::Russian => "Открыть" });
+                        ui.strong(match self.language { Language::English => "Type", Language::Russian => "Тип" });
+                        ui.strong(match self.language { Language::English => "Size", Language::Russian => "Размер" });
+                        ui.strong(match self.language { Language::English => "Modified (UTC)", Language::Russian => "Изменён (UTC)" });
+                        ui.strong(match self.language { Language::English => "Open", Language::Russian => "Открыть" });
                         ui.end_row();
                         let column = self.sort_column;
                         let descending = self.sort_descending;
@@ -252,6 +265,16 @@ impl eframe::App for RustSearchApp {
                             });
                             ui.add_sized([path_width, 26.0], egui::Label::new(egui::RichText::new(&full_path).size(14.0)).truncate()).on_hover_text(&full_path);
                             ui.label(if root.is_empty() { format!("{:08X}", entry.volume_id) } else { root.clone() });
+                            let directory = entry.file_attributes & 0x10 != 0;
+                            let kind = if directory {
+                                match self.language { Language::English => "Folder", Language::Russian => "Папка" }.to_owned()
+                            } else {
+                                std::path::Path::new(&entry.name).extension().and_then(|v| v.to_str()).map(|v| v.to_uppercase()).unwrap_or_else(|| match self.language { Language::English => "File".into(), Language::Russian => "Файл".into() })
+                            };
+                            ui.label(kind);
+                            let details = self.details.get(&(entry.volume_id, entry.file_reference_number));
+                            ui.label(details.and_then(|d| d.size).map(format_size).unwrap_or_else(|| "—".into()));
+                            ui.label(details.and_then(|d| d.modified.as_deref()).unwrap_or("—"));
                             if ui.small_button(match self.language { Language::English => "Open", Language::Russian => "Открыть" }).clicked() && !root.is_empty() {
                                 open_path_async(full_path.clone());
                             }
@@ -279,6 +302,29 @@ impl eframe::App for RustSearchApp {
         }
         ctx.request_repaint_after(Duration::from_millis(250));
     }
+}
+
+fn format_size(bytes: u64) -> String {
+    if bytes < 1024 { return format!("{bytes} B"); }
+    let mut value = bytes as f64;
+    for unit in ["KB", "MB", "GB", "TB"] {
+        value /= 1024.0;
+        if value < 1024.0 || unit == "TB" { return format!("{value:.1} {unit}"); }
+    }
+    unreachable!()
+}
+
+fn format_utc(seconds: u64) -> String {
+    let z = (seconds / 86400) as i64 + 719468;
+    let era = z / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 };
+    format!("{year:04}-{month:02}-{day:02} {:02}:{:02}", seconds / 3600 % 24, seconds / 60 % 60)
 }
 
 fn localized_status(status: &str, language: Language) -> String {
@@ -575,7 +621,21 @@ fn main() -> eframe::Result<()> {
                 WorkerCommand::Search(query) => {
                     let result = search_index.search(&query, 500);
                     match result {
-                        Ok(results) => { let _ = search_events.send(UiEvent::SearchResults(query, results)); }
+                        Ok(results) => {
+                            let _ = search_events.send(UiEvent::SearchResults(query.clone(), results.clone()));
+                            let mut details = HashMap::new();
+                            for entry in &results {
+                                if search_shutdown.load(Ordering::Acquire) { break; }
+                                let drive = (entry.volume_id & 255) as u8 as char;
+                                if !drive.is_ascii_alphabetic() { continue; }
+                                let path = format!("{}:\\{}", drive, entry.path);
+                                if let Ok(meta) = std::fs::metadata(path) {
+                                    let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|t| format_utc(t.as_secs()));
+                                    details.insert((entry.volume_id, entry.file_reference_number), FileDetails { size: if meta.is_file() { Some(meta.len()) } else { None }, modified });
+                                }
+                            }
+                            let _ = search_events.send(UiEvent::Metadata(query, details));
+                        }
                         Err(error) => { let _ = search_events.send(UiEvent::Status(format!("Search failed: {error}"))); }
                     }
                 }
