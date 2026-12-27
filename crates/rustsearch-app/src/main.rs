@@ -18,6 +18,7 @@ enum UiEvent {
     SearchResults(String, Vec<IndexedEntry>),
     Volumes(HashMap<u64, String>),
     Status(String),
+    IndexChanged,
 }
 
 struct RustSearchApp {
@@ -54,6 +55,7 @@ impl eframe::App for RustSearchApp {
                 UiEvent::SearchResults(_, _) => {},
                 UiEvent::Volumes(volumes) => self.volume_roots = volumes,
                 UiEvent::Status(status) => self.status = status,
+                UiEvent::IndexChanged => {\n                    if !self.query.trim().is_empty() {\n                        self.last_submitted_query.clear();\n                        self.pending_search = Some(Instant::now() + Duration::from_millis(25));\n                    }\n                },
             }
         }
 
@@ -339,7 +341,7 @@ fn monitor_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
                 if let Err(error) = index.apply_usn_page(volume_id, &records, checkpoint) {
                     send(format!("{}: live index update failed ({error})", volume.drive));
                 } else {
-                    send(format!("{}: index live • {} change records", volume.drive, records.len()));
+                    send(format!("{}: index live • {} change records", volume.drive, records.len()));\n                    let _ = events.send(UiEvent::IndexChanged);
                 }
             }
             Ok(_) => {}
