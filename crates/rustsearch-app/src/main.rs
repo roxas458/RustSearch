@@ -112,7 +112,11 @@ impl eframe::App for RustSearchApp {
                     self.sort_dirty = true;
                     let desired: std::collections::HashSet<_> = icons.keys().cloned().collect();
                     for (key, pixels) in icons {
-                        if self.textures.contains_key(&key) { continue; }
+                        if let Some(texture) = self.textures.get_mut(&key) {
+                            let image = egui::ColorImage::from_rgba_unmultiplied([shell_icons::ICON_SIZE; 2], pixels.as_slice());
+                            texture.set(image, egui::TextureOptions::LINEAR);
+                            continue;
+                        }
                         if self.textures.len() >= shell_icons::CACHE_LIMIT {
                             if let Some(old) = self.textures.keys().find(|old| !desired.contains(*old)).cloned() { self.textures.remove(&old); } else { continue; }
                         }
@@ -322,7 +326,7 @@ impl eframe::App for RustSearchApp {
                             let entry = &self.results[row_index];
                             ui.horizontal(|ui| {
                             let root = self.volume_roots.get(&entry.volume_id).cloned().unwrap_or_default();
-                            let full_path = format!("{}\\{}", root.trim_end_matches('\\'), entry.path);
+                            let full_path = format!("{}\\{}", root.trim_end_matches('\\'), entry.path.trim_start_matches('\\'));
                             let selected = row_index == self.selected_result;
                             let name_response = ui.allocate_ui_with_layout(egui::vec2(name_width, 26.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                 let key = full_path.clone();
@@ -436,13 +440,14 @@ fn matches_query_filters(entry: &rustsearch_ntfs::UnifiedEntry, roots: &HashMap<
         if (entry.file_attributes & 0x10 != 0) != want_directory { return false; }
     }
     if let Some(extension) = filters.extension.as_deref() {
+        if entry.file_attributes & 0x10 != 0 { return false; }
         let actual = std::path::Path::new(&entry.name).extension()
             .and_then(|v| v.to_str()).unwrap_or("").to_lowercase();
         if actual != extension { return false; }
     }
     if let Some(volume) = filters.volume.as_deref() {
         let Some(root) = roots.get(&entry.volume_id) else { return false; };
-        if !root.to_lowercase().contains(volume) { return false; }
+        if !root.trim_end_matches(['\\', ':']).eq_ignore_ascii_case(volume.trim_end_matches(['\\', ':'])) { return false; }
     }
     true
 }
@@ -755,7 +760,7 @@ fn run_indexing(index: Arc<IndexStore>, events: mpsc::Sender<UiEvent>, shutdown:
             match discover_volumes() {
                 Ok(found) => {
                     let next: HashMap<u64, String> = found.iter().map(|v| (volume_key(v), v.drive.clone())).collect();
-                    if next != roots {
+                    if next != roots || last_count.is_none() {
                         roots = next;
                         let _ = events.send(UiEvent::Volumes(roots.clone()));
                         let _ = events.send(UiEvent::IndexChanged);
@@ -793,12 +798,11 @@ fn ensure_elevated() -> Result<bool, String> {
     use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
     use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK, SW_SHOWNORMAL};
 
-    // Avoid an elevation loop if Windows starts the relaunch with the marker.
-    if std::env::args_os().any(|arg| arg == "--elevated-relaunch") {
-        return Ok(false);
-    }
     let is_admin = unsafe { IsUserAnAdmin() } != 0;
     if is_admin { return Ok(false); }
+    if std::env::args_os().any(|arg| arg == "--elevated-relaunch") {
+        return Err("Elevated relaunch did not obtain administrator rights.".into());
+    }
 
     let executable = std::env::current_exe()
         .map_err(|error| format!("Cannot locate executable: {error}"))?;
