@@ -93,7 +93,7 @@ impl IndexStore {
         let name = String::from_utf8(bytes[28..].to_vec())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 filename"))?;
         Ok(IndexedEntry { volume_id, file_reference_number: frn,
-            parent_file_reference_number, usn, reason, file_attributes, name })
+            parent_file_reference_number, usn, reason, file_attributes, path: name.clone(), name })
     }
 
     /// Atomically apply changes and persist the cursor. FRNs are volume-scoped.
