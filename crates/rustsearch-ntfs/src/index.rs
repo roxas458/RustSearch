@@ -502,6 +502,35 @@ impl IndexStore {
         Ok(())
     }
 
+    /// Enumerate a bounded page of direct children in FRN order.
+    /// The caller can resume using the last returned identifier.
+    pub fn children_page(&self, volume_id: u64, parent: FileReferenceNumber,
+        after: Option<FileReferenceNumber>, limit: usize) -> io::Result<Vec<UnifiedEntry>> {
+        if limit == 0 || after == Some(u128::MAX) { return Ok(Vec::new()); }
+        let read = self.db.begin_read().map_err(db_error)?;
+        let parents = read.open_table(UNIFIED_PARENTS).map_err(db_error)?;
+        let entries = read.open_table(MIGRATED).map_err(db_error)?;
+        let prefix = Self::key128(volume_id, parent);
+        let mut lower = prefix.to_vec();
+        lower.extend_from_slice(&after.map_or(0, |v| v + 1).to_be_bytes());
+        let mut upper = prefix.to_vec();
+        upper.extend_from_slice(&u128::MAX.to_be_bytes());
+        let mut result = Vec::with_capacity(limit.min(256));
+        for item in parents.range(lower.as_slice()..=upper.as_slice()).map_err(db_error)? {
+            let (key, _) = item.map_err(db_error)?;
+            let bytes = key.value();
+            if bytes.len() != 40 { return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid parent posting")); }
+            let child = u128::from_be_bytes(bytes[24..].try_into().unwrap());
+            if child == parent { continue; }
+            let child_key = Self::key128(volume_id, child);
+            let row = entries.get(child_key.as_slice()).map_err(db_error)?
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "dangling parent posting"))?;
+            result.push(UnifiedEntry::decode(volume_id, child, row.value())?);
+            if result.len() >= limit { break; }
+        }
+        Ok(result)
+    }
+
     /// Search the unified index without truncating file identifiers.
     pub fn search_unified(&self, query: &str, limit: usize) -> io::Result<Vec<(UnifiedEntry, String)>> {
         let query = query.trim().replace('/', "\\").to_lowercase();
