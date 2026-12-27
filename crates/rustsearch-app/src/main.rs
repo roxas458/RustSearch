@@ -611,7 +611,7 @@ fn database_path() -> PathBuf {
 }
 
 fn sync_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
-    events: &mpsc::Sender<UiEvent>, shutdown: &AtomicBool) {
+    events: &mpsc::Sender<UiEvent>, shutdown: &AtomicBool, buffer: &mut [u8]) {
     if shutdown.load(Ordering::Acquire) { return; }
     let volume_id = volume_key(volume);
     let send = |message: String| { let _ = events.send(UiEvent::Status(message)); };
@@ -667,6 +667,8 @@ fn sync_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
             low_usn: 0,
             high_usn: snapshot_usn,
         };
+        // Time-slice initial scans so other volumes and journal replay are not starved.
+        let slice_started = Instant::now();
         loop {
             if shutdown.load(Ordering::Acquire) { return; }
             match enumerate_mft_page(volume, cursor) {
@@ -688,6 +690,7 @@ fn sync_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
                     if page_completed {
                         break;
                     }
+                    if slice_started.elapsed() >= Duration::from_secs(2) { return; }
                     // Yield between bounded MFT pages to keep CPU usage modest.
                     thread::sleep(Duration::from_millis(2));
                 }
@@ -718,10 +721,9 @@ fn sync_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
 
     if checkpoint.last_usn < current.next_usn {
         let mut start_usn = checkpoint.last_usn;
-        let mut buffer = vec![0u8; 1024 * 1024];
         for _ in 0..16 {
             if start_usn >= current.next_usn || shutdown.load(Ordering::Acquire) { break; }
-            match read_journal_page(volume, current, start_usn, u32::MAX, &mut buffer) {
+            match read_journal_page(volume, current, start_usn, u32::MAX, buffer) {
                 Ok((next_usn, records)) if next_usn > start_usn => {
                     checkpoint.last_usn = next_usn;
                     if let Err(error) = index.apply_mixed_page(volume_id, &records.v2, &records.v3, &records.v4, checkpoint) {
@@ -746,6 +748,7 @@ fn run_indexing(index: Arc<IndexStore>, events: mpsc::Sender<UiEvent>, shutdown:
     let mut roots: HashMap<u64, String> = HashMap::new();
     let mut last_discovery = None::<Instant>;
     let mut last_count = None;
+    let mut replay_buffer = vec![0u8; 1024 * 1024];
     while !shutdown.load(Ordering::Acquire) {
         if last_discovery.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
             last_discovery = Some(Instant::now());
@@ -769,7 +772,7 @@ fn run_indexing(index: Arc<IndexStore>, events: mpsc::Sender<UiEvent>, shutdown:
         }
         for volume in &volumes {
             if shutdown.load(Ordering::Acquire) { break; }
-            sync_volume(&index, volume, &events, &shutdown);
+            sync_volume(&index, volume, &events, &shutdown, &mut replay_buffer);
         }
         if let Ok(count) = index.entry_count() {
             if last_count != Some(count) {
