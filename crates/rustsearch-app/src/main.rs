@@ -381,7 +381,8 @@ fn sync_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
 }
 
 fn monitor_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
-    events: &mpsc::Sender<UiEvent>) {
+    events: &mpsc::Sender<UiEvent>, shutdown: &AtomicBool) {
+    if shutdown.load(Ordering::Acquire) { return; }
     let volume_id = volume_key(volume);
     let send = |message: String| { let _ = events.send(UiEvent::Status(message)); };
     let mut buffer = vec![0u8; 256 * 1024];
@@ -470,8 +471,13 @@ fn main() -> eframe::Result<()> {
     let search_shutdown = Arc::clone(&shutdown);
     let search_index = Arc::clone(&index);
     let search_events = event_tx.clone();
-    thread::spawn(move || {
-        while let Ok(command) = command_rx.recv() {
+    let search_worker = thread::spawn(move || {
+        while !search_shutdown.load(Ordering::Acquire) {
+            let command = match command_rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(command) => command,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
             if search_shutdown.load(Ordering::Acquire) { break; }
             match command {
                 WorkerCommand::Search(query) => {
@@ -488,7 +494,7 @@ fn main() -> eframe::Result<()> {
     let indexing_index = Arc::clone(&index);
     let indexing_events = event_tx.clone();
     let indexing_shutdown = Arc::clone(&shutdown);
-    thread::spawn(move || run_indexing(indexing_index, indexing_events, indexing_shutdown));
+    let indexing_worker = thread::spawn(move || run_indexing(indexing_index, indexing_events, indexing_shutdown));
 
     let event_context = Arc::new(Mutex::new(None::<egui::Context>));
     #[cfg(windows)]
@@ -535,12 +541,21 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let app_shutdown = Arc::clone(&shutdown);
+    let result = eframe::run_native(
         "RustSearch",
         options,
         Box::new(move |creation_context| {
             if let Ok(mut context) = event_context.lock() { *context = Some(creation_context.egui_ctx.clone()); }
-            Ok(Box::new(RustSearchApp::new(command_tx, event_rx, tray_available, shutdown)))
+            Ok(Box::new(RustSearchApp::new(command_tx, event_rx, tray_available, app_shutdown)))
         }),
-    )
+    );
+    shutdown.store(true, Ordering::Release);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !(search_worker.is_finished() && indexing_worker.is_finished()) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    if search_worker.is_finished() { let _ = search_worker.join(); }
+    if indexing_worker.is_finished() { let _ = indexing_worker.join(); }
+    result
 }
