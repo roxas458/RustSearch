@@ -1,3 +1,4 @@
+mod branding;
 use eframe::egui;
 use rustsearch_ntfs::{
     discover_volumes, enumerate_mft_page, query_journal, read_journal_page,
@@ -632,17 +633,17 @@ fn run_indexing(index: Arc<IndexStore>, events: mpsc::Sender<UiEvent>, shutdown:
 }
 
 #[cfg(windows)]
-fn ensure_elevated() -> Result<(), String> {
+fn ensure_elevated() -> Result<bool, String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
     use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK, SW_SHOWNORMAL};
 
     // Avoid an elevation loop if Windows starts the relaunch with the marker.
     if std::env::args_os().any(|arg| arg == "--elevated-relaunch") {
-        return Ok(());
+        return Ok(false);
     }
     let is_admin = unsafe { IsUserAnAdmin() } != 0;
-    if is_admin { return Ok(()); }
+    if is_admin { return Ok(false); }
 
     let executable = std::env::current_exe()
         .map_err(|error| format!("Cannot locate executable: {error}"))?;
@@ -665,14 +666,15 @@ fn ensure_elevated() -> Result<(), String> {
         unsafe { MessageBoxW(std::ptr::null_mut(), message.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING); }
         return Err("Administrator permission was not granted; NTFS indexing was not started.".into());
     }
-    Ok(())
+    Ok(true)
 }
 
 fn main() -> eframe::Result<()> {
     #[cfg(windows)]
-    if let Err(message) = ensure_elevated() {
-        eprintln!("{message}");
-        return Ok(());
+    match ensure_elevated() {
+        Ok(true) => return Ok(()),
+        Ok(false) => {},
+        Err(message) => { eprintln!("{message}"); return Ok(()); }
     }
 
     // Keep parallel page parsing bounded so indexing does not monopolize CPUs.
@@ -762,15 +764,7 @@ fn main() -> eframe::Result<()> {
             if event.id == exit_id { let _ = tray_events.send(UiEvent::TrayExit); }
             if let Ok(context) = repaint.lock() { if let Some(context) = context.as_ref() { context.request_repaint(); } }
         }));
-        let mut rgba = vec![0u8; 16 * 16 * 4];
-        for y in 0..16 { for x in 0..16 {
-            let dx = x as i32 - 7; let dy = y as i32 - 7;
-            if dx * dx + dy * dy <= 42 {
-                let i = (y * 16 + x) * 4;
-                rgba[i..i+4].copy_from_slice(&[55, 145, 235, 255]);
-            }
-        }}
-        let icon = Icon::from_rgba(rgba, 16, 16).expect("valid tray icon");
+        let icon = Icon::from_rgba(branding::rgba(32), 32, 32).expect("valid tray icon");
         match TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip("RustSearch").with_icon(icon).build() {
             Ok(icon) => Some(icon),
             Err(error) => { eprintln!("Cannot create system tray icon: {error}"); None }
@@ -784,6 +778,7 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("RustSearch")
+            .with_icon(Arc::new(egui::IconData { rgba: branding::rgba(64), width: 64, height: 64 }))
             .with_inner_size([980.0, 680.0])
             .with_min_inner_size([680.0, 460.0]),
         ..Default::default()
