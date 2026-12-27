@@ -366,6 +366,7 @@ impl IndexStore {
             let mut grams = write.open_table(MIGRATED_GRAMS).map_err(db_error)?;
             let mut parents = write.open_table(UNIFIED_PARENTS).map_err(db_error)?;
             let mut tombstones = write.open_table(UNIFIED_TOMBSTONES).map_err(db_error)?;
+            let mut extents = write.open_table(EXTENTS_128).map_err(db_error)?;
             for entry in records {
                 let key = Self::key128(entry.volume_id, entry.file_reference_number);
                 if tombstones.get(key.as_slice()).map_err(db_error)?.is_some_and(|v| v.value() >= entry.usn) {
@@ -402,6 +403,7 @@ impl IndexStore {
                 }
                 if entry.reason & FILE_DELETE != 0 {
                     entries.remove(key.as_slice()).map_err(db_error)?;
+                    extents.remove(key.as_slice()).map_err(db_error)?;
                     tombstones.insert(key.as_slice(), entry.usn).map_err(db_error)?;
                 } else {
                     let row = entry.encode()?;
@@ -422,8 +424,10 @@ impl IndexStore {
         if let Some((volume_id, records)) = extent_records {
         {
             let mut extents = write.open_table(EXTENTS_128).map_err(db_error)?;
+            let tombstones = write.open_table(UNIFIED_TOMBSTONES).map_err(db_error)?;
             for record in records {
                 let key = Self::key128(volume_id, record.file_reference_number);
+                if tombstones.get(key.as_slice()).map_err(db_error)?.is_some_and(|v| v.value() >= record.usn) { continue; }
                 if let Some(old) = extents.get(key.as_slice()).map_err(db_error)? {
                     let old_bytes = old.value();
                     if old_bytes.len() < 24 {
