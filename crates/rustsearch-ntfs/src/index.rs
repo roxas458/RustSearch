@@ -192,6 +192,13 @@ impl IndexStore {
 
     /// Prepare a shadow snapshot on first startup. The legacy runtime remains
     /// authoritative until all read/write/reset operations can switch together.
+    /// Number of live entries in the active index, without scanning records.
+    pub fn entry_count(&self) -> io::Result<u64> {
+        let read = self.db.begin_read().map_err(db_error)?;
+        let table = read.open_table(MIGRATED).map_err(db_error)?;
+        table.len().map_err(db_error)
+    }
+
     pub fn initialize_unified_snapshot(&self) -> io::Result<()> {
         let exists = {
             let read = self.db.begin_read().map_err(db_error)?;
