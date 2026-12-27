@@ -1,0 +1,17 @@
+name: Windows validation
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check workspace
+        run: cargo check --workspace --all-targets
+      - name: Run regression tests
+        run: cargo test --workspace
+      - name: Build release
+        run: cargo build --workspace --release
