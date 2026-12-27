@@ -135,6 +135,13 @@ impl IndexStore {
             write.open_table(CHECKPOINTS).map_err(db_error)?;
             write.open_table(ENTRIES_128).map_err(db_error)?;
             write.open_table(EXTENTS_128).map_err(db_error)?;
+            write.open_table(SCHEMA).map_err(db_error)?;
+            write.open_table(MIGRATED).map_err(db_error)?;
+            write.open_table(MIGRATED_NAMES).map_err(db_error)?;
+            write.open_table(MIGRATED_GRAMS).map_err(db_error)?;
+            write.open_table(UNIFIED_PARENTS).map_err(db_error)?;
+            write.open_table(UNIFIED_TOMBSTONES).map_err(db_error)?;
+            write.open_table(UNIFIED_CHECKPOINTS).map_err(db_error)?;
         }
         write.commit().map_err(db_error)?;
         Ok(Self { db })
@@ -267,6 +274,15 @@ impl IndexStore {
             }
             if target.len().map_err(db_error)? != count || names.len().map_err(db_error)? != count {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "migration count mismatch"));
+            }
+            let legacy_cursors = write.open_table(CHECKPOINTS).map_err(db_error)?;
+            let mut unified_cursors = write.open_table(UNIFIED_CHECKPOINTS).map_err(db_error)?;
+            for item in legacy_cursors.iter().map_err(db_error)? {
+                let (key, value) = item.map_err(db_error)?;
+                if key.value().len() != 8 || value.value().len() != 25 {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid legacy journal cursor"));
+                }
+                unified_cursors.insert(key.value(), value.value()).map_err(db_error)?;
             }
             schema.insert("legacy_snapshot_version", 1).map_err(db_error)?;
             schema.insert("legacy_snapshot_count", count).map_err(db_error)?;
