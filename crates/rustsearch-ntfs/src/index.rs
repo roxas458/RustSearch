@@ -147,6 +147,21 @@ impl IndexStore {
         Ok(Self { db })
     }
 
+    /// Prepare a shadow snapshot on first startup. The legacy runtime remains
+    /// authoritative until all read/write/reset operations can switch together.
+    pub fn initialize_unified_snapshot(&self) -> io::Result<()> {
+        let exists = {
+            let read = self.db.begin_read().map_err(db_error)?;
+            let schema = read.open_table(SCHEMA).map_err(db_error)?;
+            let exists = schema.get("legacy_snapshot_version").map_err(db_error)?.is_some();
+            exists
+        };
+        if !exists {
+            self.prepare_legacy_migration()?;
+        }
+        Ok(())
+    }
+
     fn key(volume_id: u64, frn: u64) -> [u8; 16] {
         let mut key = [0u8; 16];
         key[..8].copy_from_slice(&volume_id.to_be_bytes());
