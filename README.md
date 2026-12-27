@@ -11,7 +11,8 @@ RustSearch is an open-source Windows desktop application written in Rust. Its go
 - [x] Rust workspace with separate core, NTFS backend, and desktop app crates.
 - [x] Case-insensitive name/path matching primitives.
 - [x] NTFS volume discovery for fixed drive-letter volumes.
-- [x] Native Windows volume handles and `FSCTL_ENUM_USN_DATA` MFT enumeration.
+- [x] Native Windows volume handles and page-based `FSCTL_ENUM_USN_DATA` MFT enumeration.
+- [x] Parallel parsing of bounded MFT pages using Rayon.
 - [x] USN journal metadata query and incremental page reader.
 - [x] Resumable MFT cursor data and cancellation between enumeration pages.
 - [x] Parent-reference path resolution primitives with cycle/depth protection.
