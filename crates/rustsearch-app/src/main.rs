@@ -18,7 +18,7 @@ struct FileDetails {
 }
 
 enum WorkerCommand {
-    Search(String),
+    Search(String, HashMap<u64, String>),
 }
 
 enum UiEvent {
@@ -100,7 +100,7 @@ impl eframe::App for RustSearchApp {
                 UiEvent::SearchResults(_, _) => {},
                 UiEvent::Metadata(query, details) if query == self.query => self.details = details,
                 UiEvent::Metadata(_, _) => {},
-                UiEvent::Volumes(volumes) => self.volume_roots = volumes,
+                UiEvent::Volumes(volumes) => { self.volume_roots = volumes; self.last_submitted_query.clear(); if !self.query.trim().is_empty() { self.pending_search = Some(Instant::now()); } },
                 UiEvent::IndexCount(count) => self.index_count = Some(count),
                 UiEvent::Status(status) => self.status = status,
                 UiEvent::IndexProgress(drive, count, complete) => { self.progress.insert(drive, (count, complete)); },
@@ -150,10 +150,11 @@ impl eframe::App for RustSearchApp {
                     .font(egui::TextStyle::Heading),
             );
             if response.changed() {
+                self.results.clear(); self.details.clear(); self.selected_result = 0;
                 self.pending_search = Some(Instant::now() + Duration::from_millis(90));
                 ctx.request_repaint_after(Duration::from_millis(90));
             }
-            if !self.results.is_empty() {
+            if !self.results.is_empty() && !response.has_focus() {
                 if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) { self.selected_result = (self.selected_result + 1).min(self.results.len() - 1); }
                 if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) { self.selected_result = self.selected_result.saturating_sub(1); }
                 if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -166,7 +167,7 @@ impl eframe::App for RustSearchApp {
             }
             if self.pending_search.is_some_and(|deadline| Instant::now() >= deadline) {
                 if self.query != self.last_submitted_query {
-                    match self.command_tx.try_send(WorkerCommand::Search(self.query.clone())) {
+                    match self.command_tx.try_send(WorkerCommand::Search(self.query.clone(), self.volume_roots.clone())) {
                         Ok(()) => {
                             self.last_submitted_query = self.query.clone();
                             self.pending_search = None;
@@ -229,7 +230,7 @@ impl eframe::App for RustSearchApp {
                     ui.label(match self.language { Language::English => "Name column width", Language::Russian => "Ширина столбца имени" });
                     ui.add(egui::Slider::new(&mut self.name_fraction, 0.18..=0.55).show_value(false));
                 });
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
                     let width = ui.available_width();
                     let name_width = (width * self.name_fraction).max(130.0);
                     let path_width = (width - name_width - 490.0).max(150.0);
@@ -698,7 +699,7 @@ fn main() -> eframe::Result<()> {
     let search_shutdown = Arc::clone(&shutdown);
     let search_index = Arc::clone(&index);
     let search_events = event_tx.clone();
-    let metadata_queue = Arc::new((Mutex::new(None::<(String, Vec<IndexedEntry>)>), std::sync::Condvar::new()));
+    let metadata_queue = Arc::new((Mutex::new(None::<(String, Vec<IndexedEntry>, HashMap<u64, String>)>), std::sync::Condvar::new()));
     let search_metadata = Arc::clone(&metadata_queue);
     let metadata_shutdown = Arc::clone(&shutdown);
     let metadata_events = event_tx.clone();
@@ -708,7 +709,7 @@ fn main() -> eframe::Result<()> {
         while !metadata_shutdown.load(Ordering::Acquire) {
             let Ok(pending) = lock.lock() else { break; };
             let Ok((mut pending, _)) = wake.wait_timeout_while(pending, Duration::from_millis(100), |p| p.is_none() && !metadata_shutdown.load(Ordering::Acquire)) else { break; };
-            let Some((query, results)) = pending.take() else { continue; };
+            let Some((query, results, roots)) = pending.take() else { continue; };
             drop(pending);
                             let mut details = HashMap::new();
                             for entry in &results {
@@ -717,9 +718,8 @@ fn main() -> eframe::Result<()> {
                                 if let Some((usn, loaded, cached)) = metadata_cache.get(&key) {
                                     if *usn == entry.usn && loaded.elapsed() < Duration::from_secs(5) { details.insert(key, cached.clone()); continue; }
                                 }
-                                let drive = (entry.volume_id & 255) as u8 as char;
-                                if !drive.is_ascii_alphabetic() { continue; }
-                                let path = format!("{}:\\{}", drive, entry.path);
+                                let Some(root) = roots.get(&entry.volume_id) else { continue; };
+                                let path = std::path::Path::new(root).join(entry.path.trim_start_matches('\\'));
                                 if let Ok(meta) = std::fs::metadata(path) {
                                     let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|t| format_utc(t.as_secs()));
                                     let detail = FileDetails { size: if meta.is_file() { Some(meta.len()) } else { None }, modified };
@@ -743,13 +743,13 @@ fn main() -> eframe::Result<()> {
             };
             if search_shutdown.load(Ordering::Acquire) { break; }
             match command {
-                WorkerCommand::Search(query) => {
+                WorkerCommand::Search(query, roots) => {
                     let result = search_index.search(&query, 500);
                     match result {
                         Ok(results) => {
                             let _ = search_events.send(UiEvent::SearchResults(query.clone(), results.clone()));
                             let (lock, wake) = &*search_metadata;
-                            if let Ok(mut pending) = lock.lock() { *pending = Some((query, results)); wake.notify_one(); }
+                            if let Ok(mut pending) = lock.lock() { *pending = Some((query, results, roots)); wake.notify_one(); }
 
                         }
                         Err(error) => { let _ = search_events.send(UiEvent::Status(format!("Search failed: {error}"))); }
