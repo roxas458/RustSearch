@@ -3,7 +3,9 @@ use rustsearch_ntfs::{
     discover_volumes, enumerate_mft_page, query_journal, read_journal_page,
     IndexCheckpoint, IndexStore, IndexedEntry, JournalState,
 };
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -14,6 +16,7 @@ enum WorkerCommand {
 
 enum UiEvent {
     SearchResults(String, Vec<IndexedEntry>),
+    Volumes(HashMap<u64, String>),
     Status(String),
 }
 
@@ -47,6 +50,7 @@ impl eframe::App for RustSearchApp {
             match event {
                 UiEvent::SearchResults(query, results) if query == self.query => self.results = results,
                 UiEvent::SearchResults(_, _) => {},
+                UiEvent::Volumes(volumes) => self.volume_roots = volumes,
                 UiEvent::Status(status) => self.status = status,
             }
         }
