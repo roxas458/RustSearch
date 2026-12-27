@@ -239,17 +239,20 @@ impl IndexStore {
     /// lazily from parent FRNs.
     pub fn search(&self, query: &str, limit: usize) -> io::Result<Vec<IndexedEntry>> {
         let raw = query.trim().replace('/', "\\");
-        let (path_query, query) = if let Some(value) = raw.strip_prefix("path:") {
-            (true, value.to_lowercase())
+        let (mode, query) = if let Some(value) = raw.strip_prefix("path:") {
+            ("path", value.to_lowercase())
+        } else if let Some(value) = raw.strip_prefix("contains:") {
+            ("contains", value.to_lowercase())
         } else if let Some(value) = raw.strip_prefix("name:") {
-            (false, value.to_lowercase())
+            ("prefix", value.to_lowercase())
         } else {
-            (raw.contains('\\'), raw.to_lowercase())
+            (if raw.contains('\\') { "path" } else { "prefix" }, raw.to_lowercase())
         };
         if query.is_empty() || limit == 0 { return Ok(Vec::new()); }
 
         let read = self.db.begin_read().map_err(db_error)?;
         let names = read.open_table(NAMES).map_err(db_error)?;
+        let ngrams = read.open_table(NGRAMS).map_err(db_error)?;
         let entries = read.open_table(ENTRIES).map_err(db_error)?;
         let mut results = Vec::with_capacity(limit.min(256));
 
@@ -258,12 +261,26 @@ impl IndexStore {
         let mut upper = query.as_bytes().to_vec();
         upper.push(0xff);
 
-        if !path_query {
+        if mode == "prefix" {
             for item in names.range(lower.as_slice()..upper.as_slice()).map_err(db_error)? {
                 let (name_key, _) = item.map_err(db_error)?;
                 if let Some(entry) = Self::entry_from_name_key(&entries, name_key.value())? {
                     results.push(entry);
                     if results.len() >= limit { break; }
+                }
+            }
+        } else if mode == "contains" && query.chars().count() >= 3 {
+            if let Some(gram) = Self::grams(&query).first() {
+                let mut lower_gram = gram.as_bytes().to_vec();
+                lower_gram.push(0);
+                let mut upper_gram = lower_gram.clone();
+                upper_gram.push(0xff);
+                for item in ngrams.range(lower_gram.as_slice()..upper_gram.as_slice()).map_err(db_error)? {
+                    let (gram_key, _) = item.map_err(db_error)?;
+                    if let Some(entry) = Self::entry_from_gram_key(&entries, gram_key.value())? {
+                        if entry.name.to_lowercase().contains(&query) { results.push(entry); }
+                        if results.len() >= limit { break; }
+                    }
                 }
             }
         } else {
@@ -273,7 +290,8 @@ impl IndexStore {
             for item in names.iter().map_err(db_error)? {
                 let (name_key, _) = item.map_err(db_error)?;
                 if let Some(entry) = Self::entry_from_name_key(&entries, name_key.value())? {
-                    if entry.path.to_lowercase().contains(&query) {
+                    let matched = if mode == "contains" { entry.name.to_lowercase().contains(&query) } else { entry.path.to_lowercase().contains(&query) };
+                    if matched {
                         results.push(entry);
                         if results.len() >= limit { break; }
                     }
@@ -281,6 +299,21 @@ impl IndexStore {
             }
         }
         Ok(results)
+    }
+
+    fn entry_from_gram_key(
+        entries: &redb::ReadOnlyTable<&[u8], &[u8]>,
+        key: &[u8],
+    ) -> io::Result<Option<IndexedEntry>> {
+        if key.len() < 17 { return Ok(None); }
+        let split = key.len() - 16;
+        let volume_id = u64::from_be_bytes(key[split..split + 8].try_into().unwrap());
+        let frn = u64::from_be_bytes(key[split + 8..].try_into().unwrap());
+        let entry_key = Self::key(volume_id, frn);
+        let Some(value) = entries.get(entry_key.as_slice()).map_err(db_error)? else { return Ok(None); };
+        let mut entry = Self::decode(volume_id, frn, value.value())?;
+        entry.path = entry.name.clone();
+        Ok(Some(entry))
     }
 
     fn entry_from_name_key(
