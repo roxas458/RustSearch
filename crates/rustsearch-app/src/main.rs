@@ -141,149 +141,130 @@ fn database_path() -> PathBuf {
     base.join("RustSearch").join("index.redb")
 }
 
-fn run_indexing(index: Arc<IndexStore>, events: mpsc::Sender<UiEvent>) {
-    let send_status = |message: String| {
-        let _ = events.send(UiEvent::Status(message));
+fn sync_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
+    events: &mpsc::Sender<UiEvent>) {
+    let volume_id = volume.serial_number as u64;
+    let send = |message: String| { let _ = events.send(UiEvent::Status(message)); };
+    let journal = match query_journal(volume) {
+        Ok(journal) => journal,
+        Err(error) => { send(format!("{}: journal unavailable ({error})", volume.drive)); return; }
     };
 
-    let volumes = match discover_volumes() {
-        Ok(volumes) => volumes,
-        Err(error) => {
-            send_status(format!("NTFS volume discovery failed: {error}"));
+    let state = match index.journal_state(volume_id, journal) {
+        Ok(state) => state,
+        Err(error) => { send(format!("{}: index check failed ({error})", volume.drive)); return; }
+    };
+
+    if state == JournalState::FullRescanRequired {
+        send(format!("Indexing {}…", volume.drive));
+        if let Err(error) = index.clear_volume(volume_id) {
+            send(format!("{}: cannot reset stale index ({error})", volume.drive));
             return;
         }
+
+        let mut cursor = rustsearch_ntfs::EnumerationCheckpoint::from_journal(journal);
+        let mut completed = false;
+        loop {
+            match enumerate_mft_page(volume, cursor) {
+                Ok((records, next, page_completed)) => {
+                    let checkpoint = IndexCheckpoint {
+                        journal_id: journal.journal_id,
+                        last_usn: journal.next_usn,
+                        next_file_reference_number: next.next_file_reference_number,
+                        mft_complete: false,
+                    };
+                    if let Err(error) = index.apply_usn_page(volume_id, &records, checkpoint) {
+                        send(format!("{}: MFT page write failed ({error})", volume.drive));
+                        return;
+                    }
+                    cursor = next;
+                    if page_completed {
+                        let complete_checkpoint = IndexCheckpoint {
+                            mft_complete: true,
+                            ..checkpoint
+                        };
+                        if let Err(error) = index.apply_usn_page(volume_id, &[], complete_checkpoint) {
+                            send(format!("{}: cannot finalize initial index ({error})", volume.drive));
+                            return;
+                        }
+                        completed = true;
+                        break;
+                    }
+                    // Yield between bounded MFT pages so the foreground app
+                    // remains responsive and the background worker does not
+                    // continuously occupy a CPU core.
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(error) => {
+                    send(format!("{}: MFT enumeration stopped ({error})", volume.drive));
+                    return;
+                }
+            }
+        }
+        if !completed { return; }
+    }
+
+    let current = match query_journal(volume) {
+        Ok(journal) => journal,
+        Err(error) => { send(format!("{}: cannot refresh USN journal ({error})", volume.drive)); return; }
+    };
+    let mut checkpoint = match index.checkpoint(volume_id) {
+        Ok(Some(checkpoint)) if checkpoint.mft_complete => checkpoint,
+        Ok(_) => return,
+        Err(error) => { send(format!("{}: cannot read replay cursor ({error})", volume.drive)); return; }
     };
 
-    if volumes.is_empty() {
-        send_status("No accessible fixed NTFS volumes found.".into());
+    if checkpoint.journal_id != current.journal_id
+        || checkpoint.last_usn < current.lowest_valid_usn
+        || checkpoint.last_usn > current.next_usn {
+        send(format!("{}: journal changed; scheduling a safe rebuild.", volume.drive));
         return;
     }
 
-    for volume in volumes {
-        let volume_id = volume.serial_number as u64;
-        send_status(format!("Checking {}…", volume.drive));
-        let initial_journal = match query_journal(&volume) {
-            Ok(journal) => journal,
-            Err(error) => {
-                send_status(format!("{}: journal unavailable ({error})", volume.drive));
-                continue;
-            }
-        };
-
-        let state = match index.journal_state(volume_id, initial_journal) {
-            Ok(state) => state,
-            Err(error) => {
-                send_status(format!("{}: index check failed ({error})", volume.drive));
-                continue;
-            }
-        };
-
-        let mut saved = match index.checkpoint(volume_id) {
-            Ok(value) => value.unwrap_or_default(),
-            Err(error) => {
-                send_status(format!("{}: checkpoint read failed ({error})", volume.drive));
-                continue;
-            }
-        };
-
-        if state == JournalState::FullRescanRequired {
-            send_status(format!("Building initial index for {}…", volume.drive));
-            if let Err(error) = index.clear_volume(volume_id) {
-                send_status(format!("{}: cannot reset stale index ({error})", volume.drive));
-                continue;
-            }
-            saved = IndexCheckpoint {
-                journal_id: initial_journal.journal_id,
-                last_usn: initial_journal.next_usn,
-                next_file_reference_number: 0,
-            };
-            if let Err(error) = index.apply_usn_page(volume_id, &[], saved) {
-                send_status(format!("{}: cannot initialize index ({error})", volume.drive));
-                continue;
-            }
-
-            let mut cursor = rustsearch_ntfs::EnumerationCheckpoint::from_journal(initial_journal);
-            loop {
-                match enumerate_mft_page(&volume, cursor) {
-                    Ok((records, next, completed)) => {
-                        let checkpoint = IndexCheckpoint {
-                            journal_id: initial_journal.journal_id,
-                            last_usn: initial_journal.next_usn,
-                            next_file_reference_number: next.next_file_reference_number,
-                        };
-                        if let Err(error) = index.apply_usn_page(volume_id, &records, checkpoint) {
-                            send_status(format!("{}: MFT page write failed ({error})", volume.drive));
-                            break;
-                        }
-                        cursor = next;
-                        if completed {
-                            saved = checkpoint;
-                            break;
-                        }
+    if checkpoint.last_usn < current.next_usn {
+        let mut start_usn = checkpoint.last_usn;
+        let mut buffer = vec![0u8; 1024 * 1024];
+        while start_usn < current.next_usn {
+            match read_journal_page(volume, current, start_usn, u32::MAX, &mut buffer) {
+                Ok((next_usn, records)) if next_usn > start_usn => {
+                    checkpoint.last_usn = next_usn;
+                    if let Err(error) = index.apply_usn_page(volume_id, &records, checkpoint) {
+                        send(format!("{}: journal update failed ({error})", volume.drive));
+                        return;
                     }
-                    Err(error) => {
-                        send_status(format!("{}: MFT enumeration stopped ({error})", volume.drive));
-                        break;
-                    }
+                    start_usn = next_usn;
+                }
+                Ok(_) => break,
+                Err(error) => {
+                    send(format!("{}: journal replay stopped ({error})", volume.drive));
+                    return;
                 }
             }
         }
+    }
+}
 
-        // Re-read the journal after the baseline pass. The saved USN cursor
-        // points to the journal position captured before MFT enumeration.
-        let current_journal = match query_journal(&volume) {
-            Ok(journal) => journal,
-            Err(error) => {
-                send_status(format!("{}: cannot refresh USN journal ({error})", volume.drive));
-                continue;
-            }
-        };
-        let checkpoint = match index.checkpoint(volume_id) {
-            Ok(Some(checkpoint)) => checkpoint,
-            Ok(None) => continue,
-            Err(error) => {
-                send_status(format!("{}: cannot read replay cursor ({error})", volume.drive));
-                continue;
-            }
-        };
-
-        if checkpoint.journal_id != current_journal.journal_id
-            || checkpoint.last_usn < current_journal.lowest_valid_usn
-        {
-            send_status(format!("{}: journal rolled over; a fresh index is required.", volume.drive));
-            continue;
+fn run_indexing(index: Arc<IndexStore>, events: mpsc::Sender<UiEvent>) {
+    let volumes = match discover_volumes() {
+        Ok(volumes) => volumes,
+        Err(error) => {
+            let _ = events.send(UiEvent::Status(format!("NTFS volume discovery failed: {error}")));
+            return;
         }
-
-        if checkpoint.last_usn < current_journal.next_usn {
-            send_status(format!("Applying recent changes on {}…", volume.drive));
-            let mut start_usn = checkpoint.last_usn;
-            let mut buffer = vec![0u8; 1024 * 1024];
-            while start_usn < current_journal.next_usn {
-                match read_journal_page(&volume, current_journal, start_usn, u32::MAX, &mut buffer) {
-                    Ok((next_usn, records)) if next_usn > start_usn => {
-                        let update = IndexCheckpoint {
-                            journal_id: current_journal.journal_id,
-                            last_usn: next_usn,
-                            next_file_reference_number: checkpoint.next_file_reference_number,
-                        };
-                        if let Err(error) = index.apply_usn_page(volume_id, &records, update) {
-                            send_status(format!("{}: journal update failed ({error})", volume.drive));
-                            break;
-                        }
-                        start_usn = next_usn;
-                    }
-                    Ok(_) => break,
-                    Err(error) => {
-                        send_status(format!("{}: journal replay stopped ({error})", volume.drive));
-                        break;
-                    }
-                }
-            }
-        }
-        let _ = saved;
+    };
+    if volumes.is_empty() {
+        let _ = events.send(UiEvent::Status("No accessible fixed NTFS volumes found.".into()));
+        return;
     }
 
-    send_status("Index ready. Search is available.".into());
+    loop {
+        for volume in &volumes {
+            sync_volume(&index, volume, &events);
+        }
+        let _ = events.send(UiEvent::Status("Index up to date. Monitoring NTFS changes…".into()));
+        // USN Journal is checked periodically; no full directory polling.
+        thread::sleep(Duration::from_secs(3));
+    }
 }
 
 fn main() -> eframe::Result<()> {
