@@ -888,15 +888,15 @@ fn main() -> eframe::Result<()> {
             for entry in &results {
                 if metadata_shutdown.load(Ordering::Acquire) || metadata_generation.load(Ordering::Acquire) != id { break; }
                 let key = entry_key(entry);
-                if let Some((usn, loaded, cached)) = metadata_cache.get(&key) {
-                    if *usn == entry.usn && loaded.elapsed() < Duration::from_secs(5) {
-                        details.insert(key, cached.clone()); continue;
-                    }
-                }
                 let Some(root) = roots.get(&entry.volume_id) else { continue; };
                 let path = format!("{}\\{}", root.trim_end_matches('\\'), entry.path.trim_start_matches('\\'));
                 if icons.len() < shell_icons::CACHE_LIMIT && !icons.contains_key(&path) {
                     if let Some(pixels) = icon_cache.get_path(&path) { icons.insert(path.clone(), pixels); }
+                }
+                if let Some((usn, loaded, cached)) = metadata_cache.get(&key) {
+                    if *usn == entry.usn && loaded.elapsed() < Duration::from_secs(5) {
+                        details.insert(key, cached.clone()); continue;
+                    }
                 }
                 let detail = match std::fs::symlink_metadata(path) {
                     Ok(meta) => FileDetails {
