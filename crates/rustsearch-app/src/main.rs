@@ -55,7 +55,12 @@ impl eframe::App for RustSearchApp {
                 UiEvent::SearchResults(_, _) => {},
                 UiEvent::Volumes(volumes) => self.volume_roots = volumes,
                 UiEvent::Status(status) => self.status = status,
-                UiEvent::IndexChanged => {\n                    if !self.query.trim().is_empty() {\n                        self.last_submitted_query.clear();\n                        self.pending_search = Some(Instant::now() + Duration::from_millis(25));\n                    }\n                },
+                UiEvent::IndexChanged => {
+                    if !self.query.trim().is_empty() {
+                        self.last_submitted_query.clear();
+                        self.pending_search = Some(Instant::now() + Duration::from_millis(25));
+                    }
+                },
             }
         }
 
