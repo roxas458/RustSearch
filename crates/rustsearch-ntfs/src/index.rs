@@ -14,6 +14,10 @@ const NAMES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("names");
 const NGRAMS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("ngrams");
 const PATH_COMPONENTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("path_components");
 const CHECKPOINTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("checkpoints");
+pub type FileReferenceNumber = u128;
+const SCHEMA: TableDefinition<&str, u64> = TableDefinition::new("schema_metadata");
+const MIGRATED: TableDefinition<&[u8], &[u8]> = TableDefinition::new("unified_entries_v1");
+const MIGRATED_NAMES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("unified_names_v1");
 const ENTRIES_128: TableDefinition<&[u8], &[u8]> = TableDefinition::new("entries_128");
 const EXTENTS_128: TableDefinition<&[u8], &[u8]> = TableDefinition::new("extents_128");
 const FILE_DELETE: u32 = 0x0000_0200;
@@ -134,11 +138,55 @@ impl IndexStore {
     }
 
 
-    fn key128(volume_id: u64, frn: u128) -> [u8; 24] {
+    fn key128(volume_id: u64, frn: FileReferenceNumber) -> [u8; 24] {
         let mut key = [0u8; 24];
         key[..8].copy_from_slice(&volume_id.to_be_bytes());
         key[8..].copy_from_slice(&frn.to_be_bytes());
         key
+    }
+
+    /// Prepare a consistent shadow copy of the legacy V2 index.
+    /// The active tables and journal checkpoints are never modified.
+    pub fn prepare_legacy_migration(&self) -> io::Result<u64> {
+        let write = self.db.begin_write().map_err(db_error)?;
+        let mut count = 0u64;
+        {
+            let legacy = write.open_table(ENTRIES).map_err(db_error)?;
+            let mut target = write.open_table(MIGRATED).map_err(db_error)?;
+            let mut names = write.open_table(MIGRATED_NAMES).map_err(db_error)?;
+            let mut schema = write.open_table(SCHEMA).map_err(db_error)?;
+            // A shadow snapshot is prepared only once; it is not the live index.
+            if schema.get("legacy_snapshot_version").map_err(db_error)?.is_some() {
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, "migration snapshot already exists"));
+            }
+            for item in legacy.iter().map_err(db_error)? {
+                let (key, value) = item.map_err(db_error)?;
+                let k = key.value();
+                if k.len() != 16 {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid legacy key"));
+                }
+                let volume = u64::from_be_bytes(k[..8].try_into().unwrap());
+                let frn = u64::from_be_bytes(k[8..].try_into().unwrap());
+                let entry = Self::decode(volume, frn, value.value())?;
+                let new_key = Self::key128(volume, u128::from(frn));
+                let mut row = Vec::with_capacity(value.value().len() + 8);
+                row.extend_from_slice(&u128::from(entry.parent_file_reference_number).to_le_bytes());
+                row.extend_from_slice(&value.value()[8..]);
+                target.insert(new_key.as_slice(), row.as_slice()).map_err(db_error)?;
+                let mut posting = entry.name.to_lowercase().into_bytes();
+                posting.push(0);
+                posting.extend_from_slice(&new_key);
+                names.insert(posting.as_slice(), &[][..]).map_err(db_error)?;
+                count += 1;
+            }
+            if target.len().map_err(db_error)? != count || names.len().map_err(db_error)? != count {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "migration count mismatch"));
+            }
+            schema.insert("legacy_snapshot_version", 1).map_err(db_error)?;
+            schema.insert("legacy_snapshot_count", count).map_err(db_error)?;
+        }
+        write.commit().map_err(db_error)?;
+        Ok(count)
     }
 
     /// Store V3 records in a separate 128-bit namespace while the legacy V2
