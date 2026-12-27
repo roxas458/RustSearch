@@ -463,6 +463,47 @@ mod win {
         }
     }
 
+    pub(super) fn wait_journal_page(
+        volume: &NtfsVolume,
+        journal: UsnJournalInfo,
+        start_usn: i64,
+        reason_mask: u32,
+        timeout_ms: u64,
+        output: &mut [u8],
+    ) -> Result<(i64, Vec<super::UsnRecordV2>), NtfsError> {
+        let handle = open_volume(volume)?;
+        let request = ReadUsnJournalDataV0 {
+            start_usn,
+            reason_mask,
+            return_only_on_close: 0,
+            timeout: timeout_ms.saturating_mul(1_000),
+            bytes_to_wait_for: 1,
+            journal_id: journal.journal_id,
+        };
+        let returned = ioctl(
+            &handle,
+            FSCTL_READ_USN_JOURNAL,
+            (&request as *const ReadUsnJournalDataV0).cast(),
+            std::mem::size_of::<ReadUsnJournalDataV0>() as u32,
+            output,
+        )?;
+        if returned == 0 { return Ok((start_usn, Vec::new())); }
+        if returned < 8 { return Err(NtfsError::MalformedBuffer); }
+        let next_usn = i64::from_le_bytes(output[0..8].try_into().map_err(|_| NtfsError::MalformedBuffer)?);
+        let mut records = Vec::new();
+        let mut offset = 8usize;
+        while offset + 8 <= returned {
+            let length = u32::from_le_bytes(output[offset..offset + 4].try_into().map_err(|_| NtfsError::MalformedBuffer)?) as usize;
+            if length < 8 || length > returned - offset { return Err(NtfsError::MalformedBuffer); }
+            let record = &output[offset..offset + length];
+            if record.len() >= 6 && u16::from_le_bytes([record[4], record[5]]) == 2 {
+                if let Ok(parsed) = super::parse_usn_record_v2(record) { records.push(parsed); }
+            }
+            offset += length;
+        }
+        Ok((next_usn, records))
+    }
+
     pub(super) fn read_journal_page(
         volume: &NtfsVolume,
         journal: UsnJournalInfo,
@@ -512,7 +553,7 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{discover_volumes, enumerate_mft, enumerate_mft_page, query_journal, read_journal_page};
+pub use win::{discover_volumes, enumerate_mft, enumerate_mft_page, query_journal, read_journal_page, wait_journal_page};
 
 #[cfg(not(windows))]
 pub fn discover_volumes() -> Result<Vec<NtfsVolume>, NtfsError> {
@@ -548,6 +589,18 @@ pub fn enumerate_mft_page(
     _volume: &NtfsVolume,
     checkpoint: EnumerationCheckpoint,
 ) -> Result<(Vec<super::UsnRecordV2>, EnumerationCheckpoint, bool), NtfsError> {
+    Err(NtfsError::UnsupportedPlatform)
+}
+
+#[cfg(not(windows))]
+pub fn wait_journal_page(
+    _volume: &NtfsVolume,
+    _journal: UsnJournalInfo,
+    _start_usn: i64,
+    _reason_mask: u32,
+    _timeout_ms: u64,
+    _output: &mut [u8],
+) -> Result<(i64, Vec<super::UsnRecordV2>), NtfsError> {
     Err(NtfsError::UnsupportedPlatform)
 }
 
