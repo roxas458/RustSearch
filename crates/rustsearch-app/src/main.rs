@@ -36,6 +36,7 @@ struct RustSearchApp {
     last_submitted_query: String,
     volume_roots: HashMap<u64, String>,
     language: Language,
+    exit_requested: bool,
 }
 
 impl RustSearchApp {
@@ -50,6 +51,7 @@ impl RustSearchApp {
             last_submitted_query: String::new(),
             volume_roots: HashMap::new(),
             language: Language::English,
+            exit_requested: false,
         }
     }
 }
@@ -66,7 +68,10 @@ impl eframe::App for RustSearchApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
-                UiEvent::TrayExit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                UiEvent::TrayExit => {
+                    self.exit_requested = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                },
                 UiEvent::IndexChanged => {
                     if !self.query.trim().is_empty() {
                         self.last_submitted_query.clear();
@@ -206,7 +211,7 @@ impl eframe::App for RustSearchApp {
         });
 
         #[cfg(windows)]
-        if ctx.input(|input| input.viewport().close_requested()) {
+        if ctx.input(|input| input.viewport().close_requested()) && !self.exit_requested {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
