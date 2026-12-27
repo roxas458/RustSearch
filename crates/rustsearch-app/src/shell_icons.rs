@@ -25,7 +25,7 @@ mod platform {
         let wide: Vec<u16> = OsStr::new(&sample).encode_wide().chain(Some(0)).collect();
         let mut info: SHFILEINFOW = unsafe { std::mem::zeroed() };
         let result = unsafe {
-            SHGetFileInfoW(wide.as_ptr(), 0, &mut info, std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGetFileInfoW(wide.as_ptr(), if directory { 0x10 } else { 0 }, &mut info, std::mem::size_of::<SHFILEINFOW>() as u32,
                 SHGFI_SYSICONINDEX | SHGFI_SMALLICON)
         };
         if result == 0 { return None; }
