@@ -329,6 +329,9 @@ impl IndexStore {
         let write = self.db.begin_write().map_err(db_error)?;
         {
             let mut schema = write.open_table(SCHEMA).map_err(db_error)?;
+            if schema.get("active_unified").map_err(db_error)?.is_some() {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "cannot discard active index"));
+            }
             schema.remove("legacy_snapshot_version").map_err(db_error)?;
             schema.remove("legacy_snapshot_count").map_err(db_error)?;
         }
@@ -436,7 +439,7 @@ impl IndexStore {
         Ok(())
     }
 
-    /// Search the staging index without truncating file identifiers.
+    /// Search the unified index without truncating file identifiers.
     pub fn search_unified(&self, query: &str, limit: usize) -> io::Result<Vec<(UnifiedEntry, String)>> {
         let query = query.trim().replace('/', "\\").to_lowercase();
         if query.is_empty() || limit == 0 { return Ok(Vec::new()); }
@@ -662,6 +665,14 @@ impl IndexStore {
                     .collect::<io::Result<Vec<_>>>()?;
                 if batch.is_empty() { break; }
                 for key in batch { tombstones.remove(key.as_slice()).map_err(db_error)?; }
+            }
+            let mut extents = write.open_table(EXTENTS_128).map_err(db_error)?;
+            loop {
+                let batch = extents.range(lower.as_slice()..=upper.as_slice()).map_err(db_error)?
+                    .take(4096).map(|item| item.map(|(k,_)| k.value().to_vec()).map_err(db_error))
+                    .collect::<io::Result<Vec<_>>>()?;
+                if batch.is_empty() { break; }
+                for key in batch { extents.remove(key.as_slice()).map_err(db_error)?; }
             }
             let mut cursors = write.open_table(UNIFIED_CHECKPOINTS).map_err(db_error)?;
             cursors.remove(volume_id.to_be_bytes().as_slice()).map_err(db_error)?;
