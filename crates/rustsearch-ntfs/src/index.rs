@@ -575,7 +575,7 @@ impl IndexStore {
                 results.push((entry, child_path.clone()));
                 if results.len() >= limit { break; }
             }
-            if directory {
+            if directory && stack.len() < 1024 {
                 active.insert(child);
                 stack.push((child, None, child_path));
             }
@@ -585,6 +585,7 @@ impl IndexStore {
 
     /// Search the unified index without truncating file identifiers.
     pub fn search_unified(&self, query: &str, limit: usize) -> io::Result<Vec<(UnifiedEntry, String)>> {
+        if query.trim().is_empty() { return Ok(Vec::new()); }
         self.search_unified_cancellable(query, limit, &|| false, &|_| true)
     }
 
@@ -970,6 +971,7 @@ impl IndexStore {
 
     /// Abort a superseded query without returning a partial result.
     pub fn search_cancellable(&self, query: &str, limit: usize, cancelled: impl Fn() -> bool) -> io::Result<Vec<IndexedEntry>> {
+        if query.trim().is_empty() { return Ok(Vec::new()); }
         self.search_filtered(query, limit, cancelled, |_| true)
     }
 
