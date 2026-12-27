@@ -116,7 +116,7 @@ impl eframe::App for RustSearchApp {
                 UiEvent::IndexChanged => {
                     if !self.query.trim().is_empty() {
                         self.last_submitted_query.clear();
-                        self.pending_search = Some(Instant::now() + Duration::from_millis(25));
+                        if self.pending_search.is_none() { self.pending_search = Some(Instant::now() + Duration::from_millis(25)); }
                     }
                 },
             }
@@ -698,24 +698,21 @@ fn main() -> eframe::Result<()> {
     let search_shutdown = Arc::clone(&shutdown);
     let search_index = Arc::clone(&index);
     let search_events = event_tx.clone();
-    let search_worker = thread::spawn(move || {
+    let metadata_queue = Arc::new((Mutex::new(None::<(String, Vec<IndexedEntry>)>), std::sync::Condvar::new()));
+    let search_metadata = Arc::clone(&metadata_queue);
+    let metadata_shutdown = Arc::clone(&shutdown);
+    let metadata_events = event_tx.clone();
+    let metadata_worker = thread::spawn(move || {
         let mut metadata_cache: HashMap<(u64, u128), (i64, Instant, FileDetails)> = HashMap::new();
-        while !search_shutdown.load(Ordering::Acquire) {
-            let command = match command_rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(command) => command,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            };
-            if search_shutdown.load(Ordering::Acquire) { break; }
-            match command {
-                WorkerCommand::Search(query) => {
-                    let result = search_index.search(&query, 500);
-                    match result {
-                        Ok(results) => {
-                            let _ = search_events.send(UiEvent::SearchResults(query.clone(), results.clone()));
+        let (lock, wake) = &*metadata_queue;
+        while !metadata_shutdown.load(Ordering::Acquire) {
+            let Ok(pending) = lock.lock() else { break; };
+            let Ok((mut pending, _)) = wake.wait_timeout_while(pending, Duration::from_millis(100), |p| p.is_none() && !metadata_shutdown.load(Ordering::Acquire)) else { break; };
+            let Some((query, results)) = pending.take() else { continue; };
+            drop(pending);
                             let mut details = HashMap::new();
                             for entry in &results {
-                                if search_shutdown.load(Ordering::Acquire) { break; }
+                                if metadata_shutdown.load(Ordering::Acquire) || lock.lock().map(|p| p.is_some()).unwrap_or(true) { break; }
                                 let key = (entry.volume_id, entry.file_reference_number);
                                 if let Some((usn, loaded, cached)) = metadata_cache.get(&key) {
                                     if *usn == entry.usn && loaded.elapsed() < Duration::from_secs(5) { details.insert(key, cached.clone()); continue; }
@@ -731,7 +728,29 @@ fn main() -> eframe::Result<()> {
                                     details.insert(key, detail);
                                 }
                             }
-                            let _ = search_events.send(UiEvent::Metadata(query, details));
+
+            if !lock.lock().map(|p| p.is_some()).unwrap_or(true) {
+                let _ = metadata_events.send(UiEvent::Metadata(query, details));
+            }
+        }
+    });
+    let search_worker = thread::spawn(move || {
+        while !search_shutdown.load(Ordering::Acquire) {
+            let command = match command_rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(command) => command,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            if search_shutdown.load(Ordering::Acquire) { break; }
+            match command {
+                WorkerCommand::Search(query) => {
+                    let result = search_index.search(&query, 500);
+                    match result {
+                        Ok(results) => {
+                            let _ = search_events.send(UiEvent::SearchResults(query.clone(), results.clone()));
+                            let (lock, wake) = &*search_metadata;
+                            if let Ok(mut pending) = lock.lock() { *pending = Some((query, results)); wake.notify_one(); }
+
                         }
                         Err(error) => { let _ = search_events.send(UiEvent::Status(format!("Search failed: {error}"))); }
                     }
@@ -795,10 +814,11 @@ fn main() -> eframe::Result<()> {
     );
     shutdown.store(true, Ordering::Release);
     let deadline = Instant::now() + Duration::from_secs(3);
-    while !(search_worker.is_finished() && indexing_worker.is_finished()) && Instant::now() < deadline {
+    while !(search_worker.is_finished() && indexing_worker.is_finished() && metadata_worker.is_finished()) && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));
     }
     if search_worker.is_finished() { let _ = search_worker.join(); }
     if indexing_worker.is_finished() { let _ = indexing_worker.join(); }
+    if metadata_worker.is_finished() { let _ = metadata_worker.join(); }
     result
 }
