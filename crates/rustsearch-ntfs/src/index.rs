@@ -52,6 +52,72 @@ pub struct IndexedEntry {
     pub path: String,
 }
 
+/// Common metadata representation for both named USN record versions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnifiedEntry {
+    pub volume_id: u64,
+    pub file_reference_number: FileReferenceNumber,
+    pub parent_file_reference_number: FileReferenceNumber,
+    pub usn: i64,
+    pub reason: u32,
+    pub file_attributes: u32,
+    pub name: String,
+}
+
+impl UnifiedEntry {
+    pub fn from_v2(volume_id: u64, record: &UsnRecordV2) -> Self {
+        Self {
+            volume_id,
+            file_reference_number: u128::from(record.file_reference_number),
+            parent_file_reference_number: u128::from(record.parent_file_reference_number),
+            usn: record.usn,
+            reason: record.reason,
+            file_attributes: record.file_attributes,
+            name: record.file_name.clone(),
+        }
+    }
+
+    pub fn from_v3(volume_id: u64, record: &UsnRecordV3) -> Self {
+        Self {
+            volume_id,
+            file_reference_number: record.file_reference_number,
+            parent_file_reference_number: record.parent_file_reference_number,
+            usn: record.usn,
+            reason: record.reason,
+            file_attributes: record.file_attributes,
+            name: record.file_name.clone(),
+        }
+    }
+
+    pub fn encode(&self) -> io::Result<Vec<u8>> {
+        let name = self.name.as_bytes();
+        let len = u32::try_from(name.len()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "filename too long"))?;
+        let mut row = Vec::with_capacity(36 + name.len());
+        row.extend_from_slice(&self.parent_file_reference_number.to_le_bytes());
+        row.extend_from_slice(&self.usn.to_le_bytes());
+        row.extend_from_slice(&self.reason.to_le_bytes());
+        row.extend_from_slice(&self.file_attributes.to_le_bytes());
+        row.extend_from_slice(&len.to_le_bytes());
+        row.extend_from_slice(name);
+        Ok(row)
+    }
+
+    pub fn decode(volume_id: u64, frn: FileReferenceNumber, row: &[u8]) -> io::Result<Self> {
+        if row.len() < 36 || u32::from_le_bytes(row[32..36].try_into().unwrap()) as usize != row.len() - 36 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid unified row"));
+        }
+        Ok(Self {
+            volume_id,
+            file_reference_number: frn,
+            parent_file_reference_number: u128::from_le_bytes(row[..16].try_into().unwrap()),
+            usn: i64::from_le_bytes(row[16..24].try_into().unwrap()),
+            reason: u32::from_le_bytes(row[24..28].try_into().unwrap()),
+            file_attributes: u32::from_le_bytes(row[28..32].try_into().unwrap()),
+            name: String::from_utf8(row[36..].to_vec()).map_err(db_error)?,
+        })
+    }
+}
+
 pub struct IndexStore { db: Database }
 
 impl IndexStore {
