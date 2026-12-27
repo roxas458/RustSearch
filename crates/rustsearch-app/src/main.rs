@@ -893,6 +893,31 @@ fn main() -> eframe::Result<()> {
     result
 }
 
+#[cfg(windows)]
+struct InstanceGuard(*mut std::ffi::c_void);
+#[cfg(windows)]
+impl Drop for InstanceGuard {
+    fn drop(&mut self) {
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0); }
+    }
+}
+#[cfg(windows)]
+fn acquire_instance() -> Option<InstanceGuard> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(attributes: *const std::ffi::c_void, owner: i32, name: *const u16) -> *mut std::ffi::c_void;
+    }
+    let name: Vec<u16> = "Local\\RustSearch-Instance".encode_utf16().chain(Some(0)).collect();
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+    if !handle.is_null() && error != 183 { return Some(InstanceGuard(handle)); }
+    if !handle.is_null() { unsafe { windows_sys::Win32::Foundation::CloseHandle(handle); } }
+    let message: Vec<u16> = (if error == 183 { "RustSearch is already running. Open it from the system tray." } else { "Cannot acquire RustSearch instance lock." }).encode_utf16().chain(Some(0)).collect();
+    let title: Vec<u16> = "RustSearch".encode_utf16().chain(Some(0)).collect();
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(std::ptr::null_mut(), message.as_ptr(), title.as_ptr(), 0x40); }
+    None
+}
+
 fn run_app() -> eframe::Result<()> {
     #[cfg(windows)]
     match ensure_elevated() {
@@ -900,6 +925,12 @@ fn run_app() -> eframe::Result<()> {
         Ok(false) => {},
         Err(message) => { return Err(eframe::Error::AppCreation(Box::new(std::io::Error::new(std::io::ErrorKind::PermissionDenied, message)))); }
     }
+
+    #[cfg(windows)]
+    let _instance_guard = match acquire_instance() {
+        Some(guard) => guard,
+        None => return Ok(()),
+    };
 
     // Keep parallel page parsing bounded so indexing does not monopolize CPUs.
     let _ = rayon::ThreadPoolBuilder::new().num_threads(2).build_global();
