@@ -8,23 +8,24 @@ use rustsearch_ntfs::{
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::{mpsc, Arc, Mutex, atomic::{AtomicBool, Ordering}};
+use std::sync::{mpsc, Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}};
 use std::thread;
 use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 struct FileDetails {
     size: Option<u64>,
-    modified: Option<String>,
+    modified: Option<u64>,
 }
 
 enum WorkerCommand {
-    Search(String, HashMap<u64, String>),
+    Search(u64, String, HashMap<u64, String>),
 }
 
 enum UiEvent {
-    SearchResults(String, Vec<IndexedEntry>),
-    Metadata(String, HashMap<(u64, u128), FileDetails>),
+    SearchResults(u64, Vec<IndexedEntry>),
+    Metadata(u64, HashMap<(u64, u128), FileDetails>, HashMap<String, shell_icons::Pixels>),
+    SearchError(u64, String),
     Volumes(HashMap<u64, String>),
     Status(String),
     IndexChanged,
@@ -39,11 +40,15 @@ enum Language { English, Russian }
 
 struct RustSearchApp {
     query: String,
-    name_fraction: f32,
+    column_widths: [f32; 6],
+    textures: HashMap<String, egui::TextureHandle>,
+    generation: Arc<AtomicU64>,
+    search_pending: bool,
     dark_theme: bool,
     sort_column: u8,
     sort_descending: bool,
     selected_result: usize,
+    scroll_to_result: bool,
     results: Vec<IndexedEntry>,
     details: HashMap<(u64, u128), FileDetails>,
     status: String,
@@ -53,7 +58,6 @@ struct RustSearchApp {
     command_tx: mpsc::SyncSender<WorkerCommand>,
     event_rx: mpsc::Receiver<UiEvent>,
     pending_search: Option<Instant>,
-    last_submitted_query: String,
     volume_roots: HashMap<u64, String>,
     language: Language,
     exit_requested: bool,
@@ -62,14 +66,19 @@ struct RustSearchApp {
 }
 
 impl RustSearchApp {
-    fn new(command_tx: mpsc::SyncSender<WorkerCommand>, event_rx: mpsc::Receiver<UiEvent>, tray_available: bool, shutdown: Arc<AtomicBool>) -> Self {
+    fn new(command_tx: mpsc::SyncSender<WorkerCommand>, event_rx: mpsc::Receiver<UiEvent>, tray_available: bool, shutdown: Arc<AtomicBool>, generation: Arc<AtomicU64>) -> Self {
+        let (dark_theme, column_widths, sort_column, sort_descending) = load_settings();
         Self {
             query: String::new(),
-            name_fraction: 0.27,
-            dark_theme: true,
-            sort_column: 0,
-            sort_descending: false,
+            column_widths,
+            textures: HashMap::new(),
+            generation,
+            search_pending: false,
+            dark_theme,
+            sort_column,
+            sort_descending,
             selected_result: 0,
+            scroll_to_result: false,
             results: Vec::new(),
             details: HashMap::new(),
             status: "Opening local index…".into(),
@@ -79,7 +88,6 @@ impl RustSearchApp {
             command_tx,
             event_rx,
             pending_search: None,
-            last_submitted_query: String::new(),
             volume_roots: HashMap::new(),
             language: load_language(),
             exit_requested: false,
@@ -90,18 +98,32 @@ impl RustSearchApp {
 }
 
 impl Drop for RustSearchApp {
-    fn drop(&mut self) { self.shutdown.store(true, Ordering::Release); }
+    fn drop(&mut self) { save_settings(self); self.shutdown.store(true, Ordering::Release); }
 }
 
 impl eframe::App for RustSearchApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(event) = self.event_rx.try_recv() {
             match event {
-                UiEvent::SearchResults(query, results) if query == self.query => { self.results = results; self.selected_result = 0; self.sort_dirty = true; },
+                UiEvent::SearchResults(id, results) if id == self.generation.load(Ordering::Acquire) => { self.results = results; self.details.clear(); self.selected_result = 0; self.sort_dirty = true; self.search_pending = false; },
                 UiEvent::SearchResults(_, _) => {},
-                UiEvent::Metadata(query, details) if query == self.query => self.details = details,
-                UiEvent::Metadata(_, _) => {},
-                UiEvent::Volumes(volumes) => { self.volume_roots = volumes; self.last_submitted_query.clear(); if !self.query.trim().is_empty() { self.pending_search = Some(Instant::now()); } },
+                UiEvent::Metadata(id, details, icons) if id == self.generation.load(Ordering::Acquire) => {
+                    self.details = details;
+                    self.sort_dirty = true;
+                    let desired: std::collections::HashSet<_> = icons.keys().cloned().collect();
+                    for (key, pixels) in icons {
+                        if self.textures.contains_key(&key) { continue; }
+                        if self.textures.len() >= shell_icons::CACHE_LIMIT {
+                            if let Some(old) = self.textures.keys().find(|old| !desired.contains(*old)).cloned() { self.textures.remove(&old); } else { continue; }
+                        }
+                        let image = egui::ColorImage::from_rgba_unmultiplied([shell_icons::ICON_SIZE; 2], pixels.as_slice());
+                        self.textures.insert(key.clone(), ctx.load_texture(format!("shell:{key}"), image, egui::TextureOptions::LINEAR));
+                    }
+                },
+                UiEvent::Metadata(_, _, _) => {},
+                UiEvent::SearchError(id, error) if id == self.generation.load(Ordering::Acquire) => { self.search_pending = false; self.status = error; },
+                UiEvent::SearchError(_, _) => {},
+                UiEvent::Volumes(volumes) => { self.volume_roots = volumes; if !self.query.trim().is_empty() { self.pending_search = Some(Instant::now()); } },
                 UiEvent::IndexCount(count) => self.index_count = Some(count),
                 UiEvent::Status(status) => self.status = status,
                 UiEvent::IndexProgress(drive, count, complete) => { self.progress.insert(drive, (count, complete)); },
@@ -116,8 +138,7 @@ impl eframe::App for RustSearchApp {
                 },
                 UiEvent::IndexChanged => {
                     if !self.query.trim().is_empty() {
-                        self.last_submitted_query.clear();
-                        if self.pending_search.is_none() { self.pending_search = Some(Instant::now() + Duration::from_millis(25)); }
+                        if self.pending_search.is_none() && !self.search_pending { self.pending_search = Some(Instant::now() + Duration::from_millis(750)); }
                     }
                 },
             }
@@ -134,7 +155,7 @@ impl eframe::App for RustSearchApp {
                     ctx.set_visuals(if self.dark_theme { egui::Visuals::dark() } else { egui::Visuals::light() });
                 }
                 if ui.small_button(match self.language { Language::English => "RU", Language::Russian => "EN" }).clicked() { self.language = match self.language { Language::English => Language::Russian, Language::Russian => Language::English }; save_language(self.language); }
-                ui.label(egui::RichText::new("0.1.0 DEV")
+                ui.label(egui::RichText::new("0.1.0")
                     .small().color(egui::Color32::from_rgb(100, 170, 230)));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(egui::RichText::new("NTFS").small().weak());
@@ -152,12 +173,18 @@ impl eframe::App for RustSearchApp {
             );
             if response.changed() {
                 self.results.clear(); self.details.clear(); self.selected_result = 0;
-                self.pending_search = Some(Instant::now() + Duration::from_millis(90));
+                self.generation.fetch_add(1, Ordering::AcqRel);
+                self.search_pending = !self.query.trim().is_empty();
+                self.pending_search = self.search_pending.then(|| Instant::now() + Duration::from_millis(90));
                 ctx.request_repaint_after(Duration::from_millis(90));
             }
-            if !self.results.is_empty() && !response.has_focus() {
-                if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) { self.selected_result = (self.selected_result + 1).min(self.results.len() - 1); }
-                if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) { self.selected_result = self.selected_result.saturating_sub(1); }
+            if !self.results.is_empty() && response.has_focus() && ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                response.surrender_focus();
+                self.selected_result = 0;
+                self.scroll_to_result = true;
+            } else if !self.results.is_empty() && !response.has_focus() {
+                if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) { self.selected_result = (self.selected_result + 1).min(self.results.len() - 1); self.scroll_to_result = true; }
+                if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) { self.selected_result = self.selected_result.saturating_sub(1); self.scroll_to_result = true; }
                 if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
                     if let Some(entry) = self.results.get(self.selected_result) {
                         if let Some(root) = self.volume_roots.get(&entry.volume_id) {
@@ -167,10 +194,11 @@ impl eframe::App for RustSearchApp {
                 }
             }
             if self.pending_search.is_some_and(|deadline| Instant::now() >= deadline) {
-                if self.query != self.last_submitted_query {
-                    match self.command_tx.try_send(WorkerCommand::Search(self.query.clone(), self.volume_roots.clone())) {
+                if !self.query.trim().is_empty() {
+                    let id = self.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+                    match self.command_tx.try_send(WorkerCommand::Search(id, self.query.clone(), self.volume_roots.clone())) {
                         Ok(()) => {
-                            self.last_submitted_query = self.query.clone();
+                            self.search_pending = true;
                             self.pending_search = None;
                         }
                         Err(std::sync::mpsc::TrySendError::Full(_)) => {
@@ -178,6 +206,7 @@ impl eframe::App for RustSearchApp {
                             ui.ctx().request_repaint_after(Duration::from_millis(25));
                         }
                         Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                            self.search_pending = false;
                             self.pending_search = None;
                         }
                     }
@@ -224,40 +253,78 @@ impl eframe::App for RustSearchApp {
             } else if self.results.is_empty() {
                 ui.vertical_centered(|ui| {
                     ui.add_space(30.0);
-                    ui.label(match self.language { Language::English => "No matching files found.", Language::Russian => "Совпадений не найдено." });
+                    if self.search_pending { ui.spinner(); }
+                    ui.label(match (self.language, self.search_pending) {
+                        (Language::English, true) => "Searching…", (Language::Russian, true) => "Поиск…",
+                        (Language::English, false) => "No matching files found.", (Language::Russian, false) => "Совпадений не найдено.",
+                    });
                 });
             } else {
-                ui.horizontal(|ui| {
-                    ui.label(match self.language { Language::English => "Name column width", Language::Russian => "Ширина столбца имени" });
-                    ui.add(egui::Slider::new(&mut self.name_fraction, 0.18..=0.55).show_value(false));
+                let headers = match self.language {
+                    Language::English => ["Name", "Path", "Volume", "Type", "Size", "Modified (UTC)"],
+                    Language::Russian => ["Имя", "Путь", "Том", "Тип", "Размер", "Изменён (UTC)"],
+                };
+                ui.collapsing(match self.language { Language::English => "Column widths", Language::Russian => "Ширина столбцов" }, |ui| {
+                    for (label, width) in headers.iter().zip(self.column_widths.iter_mut()) {
+                        ui.add(egui::Slider::new(width, 70.0..=700.0).text(*label));
+                    }
                 });
-                egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                    let width = ui.available_width();
-                    let name_width = (width * self.name_fraction).max(130.0);
-                    let path_width = (width - name_width - 490.0).max(150.0);
-                    egui::Grid::new("search_results").striped(true).spacing([12.0, 7.0]).show(ui, |ui| {
-                        if ui.button(match self.language { Language::English => "Name", Language::Russian => "Имя" }).clicked() { self.sort_descending = self.sort_column == 0 && !self.sort_descending; self.sort_column = 0; self.sort_dirty = true; }
-                        if ui.button(match self.language { Language::English => "Path", Language::Russian => "Путь" }).clicked() { self.sort_descending = self.sort_column == 1 && !self.sort_descending; self.sort_column = 1; self.sort_dirty = true; }
-                        if ui.button(match self.language { Language::English => "Volume", Language::Russian => "Том" }).clicked() { self.sort_descending = self.sort_column == 2 && !self.sort_descending; self.sort_column = 2; self.sort_dirty = true; }
-                        ui.strong(match self.language { Language::English => "Type", Language::Russian => "Тип" });
-                        ui.strong(match self.language { Language::English => "Size", Language::Russian => "Размер" });
-                        ui.strong(match self.language { Language::English => "Modified (UTC)", Language::Russian => "Изменён (UTC)" });
-                        ui.strong(match self.language { Language::English => "Open", Language::Russian => "Открыть" });
-                        ui.end_row();
-                        let column = self.sort_column;
-                        let descending = self.sort_descending;
-                        if self.sort_dirty {
-                        self.results.sort_by(|a, b| {
-                            let order = match column { 1 => a.path.cmp(&b.path), 2 => a.volume_id.cmp(&b.volume_id), _ => a.name.cmp(&b.name) };
-                            if descending { order.reverse() } else { order }
-                        });
-                        self.sort_dirty = false;
+                egui::ScrollArea::horizontal().auto_shrink([false, false]).show(ui, |ui| {
+                    let [name_width, path_width, volume_width, type_width, size_width, date_width] = self.column_widths;
+                    ui.set_min_width(self.column_widths.iter().sum::<f32>() + 160.0);
+                    ui.horizontal(|ui| {
+                        for (column, label) in headers.iter().enumerate() {
+                            let arrow = if self.sort_column as usize == column { if self.sort_descending { " ↓" } else { " ↑" } } else { "" };
+                            if ui.add_sized([self.column_widths[column], 26.0], egui::Button::new(format!("{label}{arrow}"))).clicked() {
+                                self.sort_descending = self.sort_column as usize == column && !self.sort_descending;
+                                self.sort_column = column as u8; self.sort_dirty = true;
+                            }
                         }
-                        for (row_index, entry) in self.results.iter().enumerate() {
+                        ui.strong(match self.language { Language::English => "Open", Language::Russian => "Открыть" });
+                    });
+                    ui.separator();
+                        if self.sort_dirty {
+                            let selected = self.results.get(self.selected_result).map(entry_key);
+                            let column = self.sort_column;
+                            let descending = self.sort_descending;
+                            let details = &self.details;
+                            self.results.sort_by(|a, b| {
+                                let da = details.get(&entry_key(a));
+                                let db = details.get(&entry_key(b));
+                                let order = match column {
+                                    1 => a.path.cmp(&b.path), 2 => a.volume_id.cmp(&b.volume_id),
+                                    3 => file_kind_key(a).cmp(&file_kind_key(b)),
+                                    4 => da.and_then(|d| d.size).cmp(&db.and_then(|d| d.size)),
+                                    5 => da.and_then(|d| d.modified).cmp(&db.and_then(|d| d.modified)),
+                                    _ => a.name.cmp(&b.name),
+                                }.then_with(|| entry_key(a).cmp(&entry_key(b)));
+                                if descending { order.reverse() } else { order }
+                            });
+                            self.selected_result = selected.and_then(|key| self.results.iter().position(|e| entry_key(e) == key)).unwrap_or(0);
+                            self.sort_dirty = false;
+                        }
+                        let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
+                        if self.scroll_to_result {
+                            let row_height = 26.0 + ui.spacing().item_spacing.y;
+                            scroll = scroll.vertical_scroll_offset(self.selected_result as f32 * row_height);
+                            self.scroll_to_result = false;
+                        }
+                        scroll.show_rows(ui, 26.0, self.results.len(), |ui, range| {
+                        for row_index in range {
+                            let entry = &self.results[row_index];
+                            ui.horizontal(|ui| {
                             let root = self.volume_roots.get(&entry.volume_id).cloned().unwrap_or_default();
                             let full_path = format!("{}\\{}", root.trim_end_matches('\\'), entry.path);
                             let selected = row_index == self.selected_result;
-                            let name_response = ui.add_sized([name_width, 26.0], egui::Label::new(highlighted_name(&entry.name, &self.query, selected)).truncate().sense(egui::Sense::click())).on_hover_text(format!("{}\nFRN: {:X}", full_path, entry.file_reference_number));
+                            let name_response = ui.allocate_ui_with_layout(egui::vec2(name_width, 26.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                let key = file_kind_key(entry);
+                                if let Some(texture) = self.textures.get(&key) {
+                                    ui.add(egui::Image::new(texture).fit_to_exact_size(egui::vec2(16.0, 16.0)));
+                                } else {
+                                    ui.label(if entry.file_attributes & 0x10 != 0 { "▣" } else { "▪" });
+                                }
+                                ui.add_sized([(name_width - 26.0).max(20.0), 26.0], egui::Label::new(highlighted_name(&entry.name, &self.query, selected, ui.visuals().text_color())).truncate().sense(egui::Sense::click()))
+                            }).inner.on_hover_text(format!("{}\nFRN: {:X}", full_path, entry.file_reference_number));
                             if name_response.clicked() { self.selected_result = row_index; }
                             if name_response.double_clicked() && !root.is_empty() { open_path_async(full_path.clone()); }
                             name_response.context_menu(|ui| {
@@ -270,7 +337,7 @@ impl eframe::App for RustSearchApp {
                                         .parent()
                                         .map(std::path::Path::to_path_buf)
                                         .unwrap_or_else(|| std::path::PathBuf::from(&root));
-                                    let _ = Command::new("explorer.exe").arg(folder).spawn();
+                                    if !root.is_empty() { open_path_async(folder.to_string_lossy().into_owned()); }
                                     ui.close_menu();
                                 }
                                 if ui.button(match self.language { Language::English => "Copy full path", Language::Russian => "Копировать путь" }).clicked() {
@@ -283,21 +350,21 @@ impl eframe::App for RustSearchApp {
                                 }
                             });
                             ui.add_sized([path_width, 26.0], egui::Label::new(egui::RichText::new(&full_path).size(14.0)).truncate()).on_hover_text(&full_path);
-                            ui.label(if root.is_empty() { format!("{:08X}", entry.volume_id) } else { root.clone() });
+                            ui.add_sized([volume_width, 26.0], egui::Label::new(if root.is_empty() { format!("{:08X}", entry.volume_id) } else { root.clone() }).truncate());
                             let directory = entry.file_attributes & 0x10 != 0;
                             let kind = if directory {
                                 match self.language { Language::English => "Folder", Language::Russian => "Папка" }.to_owned()
                             } else {
                                 std::path::Path::new(&entry.name).extension().and_then(|v| v.to_str()).map(|v| v.to_uppercase()).unwrap_or_else(|| match self.language { Language::English => "File".into(), Language::Russian => "Файл".into() })
                             };
-                            ui.label(kind);
+                            ui.add_sized([type_width, 26.0], egui::Label::new(kind).truncate());
                             let details = self.details.get(&(entry.volume_id, entry.file_reference_number));
-                            ui.label(details.and_then(|d| d.size).map(format_size).unwrap_or_else(|| "—".into()));
-                            ui.label(details.and_then(|d| d.modified.as_deref()).unwrap_or("—"));
+                            ui.add_sized([size_width, 26.0], egui::Label::new(details.and_then(|d| d.size).map(format_size).unwrap_or_else(|| "—".into())).truncate());
+                            ui.add_sized([date_width, 26.0], egui::Label::new(details.and_then(|d| d.modified).map(format_utc).unwrap_or_else(|| "—".into())).truncate());
                             if ui.small_button(match self.language { Language::English => "Open", Language::Russian => "Открыть" }).clicked() && !root.is_empty() {
                                 open_path_async(full_path.clone());
                             }
-                            ui.end_row();
+                            });
                         }
                     });
                 });
@@ -319,15 +386,62 @@ impl eframe::App for RustSearchApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
-        ctx.request_repaint_after(Duration::from_millis(250));
+        ctx.request_repaint_after(Duration::from_millis(if self.search_pending || self.pending_search.is_some() { 50 } else { 350 }));
     }
 }
 
-fn highlighted_name(name: &str, query: &str, selected: bool) -> egui::RichText {
-    let mut text = egui::RichText::new(if selected { format!("▶ {name}") } else { format!("  {name}") }).size(15.0);
-    if selected { text = text.background_color(egui::Color32::from_rgb(45, 85, 125)).color(egui::Color32::WHITE); }
-    else if !query.trim().is_empty() && name.to_lowercase().contains(&query.to_lowercase()) { text = text.color(egui::Color32::from_rgb(100, 190, 255)); }
-    text
+fn entry_key(entry: &IndexedEntry) -> (u64, u128) {
+    (entry.volume_id, entry.file_reference_number)
+}
+
+fn file_kind_key(entry: &IndexedEntry) -> String {
+    shell_icons::key(&entry.name, entry.file_attributes & 0x10 != 0)
+}
+
+fn highlighted_name(name: &str, query: &str, selected: bool, color: egui::Color32) -> egui::text::LayoutJob {
+    let query = query.trim();
+    let needle = query.strip_prefix("name:").or_else(|| query.strip_prefix("contains:")).unwrap_or(query).to_lowercase();
+    let mut folded = String::new();
+    let mut spans = Vec::new();
+    for (offset, ch) in name.char_indices() {
+        let start = folded.len();
+        folded.extend(ch.to_lowercase());
+        spans.push((offset, ch.len_utf8(), start, folded.len()));
+    }
+    let matches: Vec<_> = if needle.is_empty() { Vec::new() } else {
+        folded.match_indices(&needle).map(|(i, m)| (i, i + m.len())).collect()
+    };
+    let mut job = egui::text::LayoutJob::default();
+    for (offset, len, start, end) in spans {
+        let matched = matches.iter().any(|&(a, b)| a < end && b > start);
+        let background = if matched { egui::Color32::from_rgb(240, 190, 65) }
+            else if selected { egui::Color32::from_rgb(45, 85, 125) } else { egui::Color32::TRANSPARENT };
+        let foreground = if matched { egui::Color32::BLACK } else if selected { egui::Color32::WHITE } else { color };
+        job.append(&name[offset..offset+len], 0.0, egui::TextFormat {
+            font_id: egui::FontId::proportional(15.0), color: foreground, background, ..Default::default()
+        });
+    }
+    job
+}
+
+fn load_settings() -> (bool, [f32; 6], u8, bool) {
+    let mut settings = (true, [240.0, 390.0, 70.0, 95.0, 95.0, 150.0], 0, false);
+    if let Ok(value) = std::fs::read_to_string(database_path().with_file_name("ui-settings.txt")) {
+        let mut fields = value.split_whitespace();
+        if let Some(theme) = fields.next() { settings.0 = theme != "light"; }
+        for width in &mut settings.1 {
+            if let Some(parsed) = fields.next().and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite()) { *width = parsed.clamp(70.0, 700.0); }
+        }
+        if let Some(column) = fields.next().and_then(|v| v.parse::<u8>().ok()) { settings.2 = column.min(5); }
+        settings.3 = fields.next() == Some("desc");
+    }
+    settings
+}
+
+fn save_settings(app: &RustSearchApp) {
+    let widths = app.column_widths.iter().map(|w| w.to_string()).collect::<Vec<_>>().join(" ");
+    let _ = std::fs::write(database_path().with_file_name("ui-settings.txt"),
+        format!("{} {} {} {}", if app.dark_theme { "dark" } else { "light" }, widths, app.sort_column, if app.sort_descending { "desc" } else { "asc" }));
 }
 
 fn format_size(bytes: u64) -> String {
@@ -362,6 +476,16 @@ fn localized_status(status: &str, language: Language) -> String {
         ("checkpoint read failed", "ошибка чтения контрольной точки"),
         ("MFT page write failed", "ошибка записи MFT"),
         ("Search failed", "Ошибка поиска"),
+        ("cannot reset stale index", "не удалось сбросить устаревший индекс"),
+        ("cannot initialize index", "не удалось создать индекс"),
+        ("MFT enumeration stopped", "перечисление MFT остановлено"),
+        ("progress saved", "прогресс сохранён"),
+        ("cannot refresh USN journal", "не удалось обновить журнал USN"),
+        ("cannot read replay cursor", "не удалось прочитать курсор USN"),
+        ("journal changed; scheduling a safe rebuild", "журнал изменился; запланирована переиндексация"),
+        ("journal update failed", "ошибка обновления журнала"),
+        ("journal replay stopped", "чтение журнала остановлено"),
+        ("NTFS volume discovery failed", "ошибка обнаружения томов NTFS"),
         ("Index synchronized. Waiting for native NTFS change notifications", "Индекс синхронизирован. Ожидание изменений NTFS"),
         ("index live", "индекс обновлён"),
         ("change records", "записей изменений"),
@@ -452,10 +576,11 @@ fn sync_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
 
     let resumable = saved.filter(|checkpoint| {
         checkpoint.journal_id == journal.journal_id
-            && checkpoint.last_usn >= journal.lowest_valid_usn
+            && checkpoint.last_usn >= journal.lowest_valid_usn.max(journal.first_usn)
             && checkpoint.last_usn <= journal.next_usn
     });
 
+    if resumable.is_some_and(|checkpoint| checkpoint.mft_complete && checkpoint.last_usn == journal.next_usn) { return; }
     let mut baseline = match resumable {
         Some(checkpoint) if checkpoint.mft_complete => None,
         Some(checkpoint) => Some(checkpoint),
@@ -481,6 +606,7 @@ fn sync_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
 
     if let Some(mut checkpoint) = baseline.take() {
         let mut processed = 0u64;
+        let mut last_update = Instant::now() - Duration::from_secs(1);
         let snapshot_usn = checkpoint.last_usn;
         let mut cursor = rustsearch_ntfs::EnumerationCheckpoint {
             next_file_reference_number: checkpoint.next_file_reference_number,
@@ -492,21 +618,20 @@ fn sync_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
             match enumerate_mft_page(volume, cursor) {
                 Ok((records, next, page_completed)) => {
                     checkpoint.next_file_reference_number = next.next_file_reference_number;
+                    checkpoint.mft_complete = page_completed;
                     if let Err(error) = index.apply_mixed_page(volume_id, &records.v2, &records.v3, &records.v4, checkpoint) {
                         send(format!("{}: MFT page write failed ({error})", volume.drive));
                         return;
                     }
                     cursor = next;
                     processed = processed.saturating_add(records.len() as u64);
-                    let _ = events.send(UiEvent::IndexProgress(volume.drive.clone(), processed, page_completed));
-                    if let Ok(count) = index.entry_count() { let _ = events.send(UiEvent::IndexCount(count)); }
-                    let _ = events.send(UiEvent::IndexChanged);
+                    if page_completed || last_update.elapsed() >= Duration::from_millis(250) {
+                        let _ = events.send(UiEvent::IndexProgress(volume.drive.clone(), processed, page_completed));
+                        if let Ok(count) = index.entry_count() { let _ = events.send(UiEvent::IndexCount(count)); }
+                        let _ = events.send(UiEvent::IndexChanged);
+                        last_update = Instant::now();
+                    }
                     if page_completed {
-                        checkpoint.mft_complete = true;
-                        if let Err(error) = index.apply_usn_page(volume_id, &[], checkpoint) {
-                            send(format!("{}: cannot finalize initial index ({error})", volume.drive));
-                            return;
-                        }
                         break;
                     }
                     // Yield between bounded MFT pages to keep CPU usage modest.
@@ -531,7 +656,7 @@ fn sync_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
     };
 
     if checkpoint.journal_id != current.journal_id
-        || checkpoint.last_usn < current.lowest_valid_usn
+        || checkpoint.last_usn < current.lowest_valid_usn.max(current.first_usn)
         || checkpoint.last_usn > current.next_usn {
         send(format!("{}: journal changed; scheduling a safe rebuild.", volume.drive));
         return;
@@ -540,7 +665,8 @@ fn sync_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
     if checkpoint.last_usn < current.next_usn {
         let mut start_usn = checkpoint.last_usn;
         let mut buffer = vec![0u8; 1024 * 1024];
-        while start_usn < current.next_usn && !shutdown.load(Ordering::Acquire) {
+        for _ in 0..16 {
+            if start_usn >= current.next_usn || shutdown.load(Ordering::Acquire) { break; }
             match read_journal_page(volume, current, start_usn, u32::MAX, &mut buffer) {
                 Ok((next_usn, records)) if next_usn > start_usn => {
                     checkpoint.last_usn = next_usn;
@@ -549,6 +675,7 @@ fn sync_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
                         return;
                     }
                     start_usn = next_usn;
+                    let _ = events.send(UiEvent::IndexChanged);
                 }
                 Ok(_) => break,
                 Err(error) => {
@@ -558,44 +685,6 @@ fn sync_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
             }
         }
     }
-}
-
-fn monitor_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
-    events: &mpsc::Sender<UiEvent>, shutdown: &AtomicBool) {
-    if shutdown.load(Ordering::Acquire) { return; }
-    let volume_id = volume_key(volume);
-    let send = |message: String| { let _ = events.send(UiEvent::Status(message)); };
-    let mut buffer = vec![0u8; 256 * 1024];
-    let journal = match query_journal(volume) {
-            Ok(journal) => journal,
-            Err(error) => { send(format!("{}: USN monitor reconnecting ({error})", volume.drive)); return; }
-        };
-        let mut checkpoint = match index.checkpoint(volume_id) {
-            Ok(Some(checkpoint)) if checkpoint.mft_complete => checkpoint,
-            _ => { send(format!("{}: index checkpoint unavailable; returning to synchronization.", volume.drive)); return; }
-        };
-        if checkpoint.journal_id != journal.journal_id
-            || checkpoint.last_usn < journal.lowest_valid_usn
-            || checkpoint.last_usn > journal.next_usn {
-            send(format!("{}: USN journal changed; monitor requires index recovery.", volume.drive));
-            return;
-        }
-        if shutdown.load(Ordering::Acquire) || checkpoint.last_usn >= journal.next_usn { return; }
-        match read_journal_page(volume, journal, checkpoint.last_usn, u32::MAX, &mut buffer) {
-            Ok((next_usn, records)) if next_usn > checkpoint.last_usn => {
-                checkpoint.last_usn = next_usn;
-                if let Err(error) = index.apply_mixed_page(volume_id, &records.v2, &records.v3, &records.v4, checkpoint) {
-                    send(format!("{}: live index update failed ({error})", volume.drive));
-                } else {
-                    send(format!("{}: index live • {} change records", volume.drive, records.len()));
-                    let _ = events.send(UiEvent::IndexChanged);
-                }
-            }
-            Ok(_) => {}
-            Err(error) => {
-                send(format!("{}: USN monitor reconnecting ({error})", volume.drive));
-            }
-        }
 }
 
 fn run_indexing(index: Arc<IndexStore>, events: mpsc::Sender<UiEvent>, shutdown: Arc<AtomicBool>) {
@@ -617,13 +706,15 @@ fn run_indexing(index: Arc<IndexStore>, events: mpsc::Sender<UiEvent>, shutdown:
     for volume in &volumes {
         sync_volume(&index, volume, &events, &shutdown);
     }
-    let _ = events.send(UiEvent::Status("Index synchronized. Waiting for native NTFS change notifications…".into()));
+    // Individual errors stay visible; do not claim synchronization succeeded after a failed volume.
+    if volumes.iter().all(|v| query_journal(v).ok().is_some_and(|journal| index.checkpoint(volume_key(v)).ok().flatten().is_some_and(|c| c.mft_complete && c.journal_id == journal.journal_id && c.last_usn == journal.next_usn))) {
+        let _ = events.send(UiEvent::Status("Index synchronized. Waiting for native NTFS change notifications…".into()));
+    }
     // Read only available journal records; never wait for future USN events.
     // A bounded idle interval allows cooperative shutdown and fair volume rotation.
     while !shutdown.load(Ordering::Acquire) {
         for volume in &volumes {
             if shutdown.load(Ordering::Acquire) { break; }
-            monitor_volume(&index, volume, &events, &shutdown);
             sync_volume(&index, volume, &events, &shutdown);
         }
         if let Ok(count) = index.entry_count() { let _ = events.send(UiEvent::IndexCount(count)); }
@@ -664,11 +755,27 @@ fn ensure_elevated() -> Result<bool, String> {
     };
     if (result as isize) <= 32 {
         let title: Vec<u16> = "RustSearch".encode_utf16().chain(Some(0)).collect();
-        let message: Vec<u16> = "Administrator permission is required to index NTFS volumes. Restart RustSearch and approve the Windows UAC prompt.".encode_utf16().chain(Some(0)).collect();
+        let message: Vec<u16> = match load_language() {
+            Language::English => "Administrator permission is required to index NTFS volumes. Restart RustSearch and approve the Windows UAC prompt.",
+            Language::Russian => "Для индексации NTFS необходимы права администратора. Перезапустите RustSearch и подтвердите запрос UAC.",
+        }.encode_utf16().chain(Some(0)).collect();
         unsafe { MessageBoxW(std::ptr::null_mut(), message.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING); }
         return Err("Administrator permission was not granted; NTFS indexing was not started.".into());
     }
     Ok(true)
+}
+
+#[cfg(windows)]
+fn cancel_worker_io(worker: &thread::JoinHandle<()>) {
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CancelSynchronousIo(thread: *mut std::ffi::c_void) -> i32;
+    }
+    if !worker.is_finished() {
+        // ERROR_NOT_FOUND is normal when the thread has no pending synchronous I/O.
+        unsafe { CancelSynchronousIo(worker.as_raw_handle()); }
+    }
 }
 
 fn main() -> eframe::Result<()> {
@@ -697,46 +804,67 @@ fn main() -> eframe::Result<()> {
     let (event_tx, event_rx) = mpsc::channel::<UiEvent>();
 
     let shutdown = Arc::new(AtomicBool::new(false));
+    let generation = Arc::new(AtomicU64::new(0));
+    let search_generation = Arc::clone(&generation);
+    let metadata_generation = Arc::clone(&generation);
     let search_shutdown = Arc::clone(&shutdown);
     let search_index = Arc::clone(&index);
     let search_events = event_tx.clone();
-    let metadata_queue = Arc::new((Mutex::new(None::<(String, Vec<IndexedEntry>, HashMap<u64, String>)>), std::sync::Condvar::new()));
+    let metadata_queue = Arc::new((Mutex::new(None::<(u64, Vec<IndexedEntry>, HashMap<u64, String>)>), std::sync::Condvar::new()));
     let search_metadata = Arc::clone(&metadata_queue);
     let metadata_shutdown = Arc::clone(&shutdown);
     let metadata_events = event_tx.clone();
     let metadata_worker = thread::spawn(move || {
+        #[cfg(windows)]
+        let com_initialized = unsafe { windows_sys::Win32::System::Com::CoInitializeEx(std::ptr::null(), windows_sys::Win32::System::Com::COINIT_APARTMENTTHREADED as u32) } >= 0;
+        let mut icon_cache = shell_icons::IconCache::default();
         let mut metadata_cache: HashMap<(u64, u128), (i64, Instant, FileDetails)> = HashMap::new();
         let (lock, wake) = &*metadata_queue;
         while !metadata_shutdown.load(Ordering::Acquire) {
             let Ok(pending) = lock.lock() else { break; };
             let Ok((mut pending, _)) = wake.wait_timeout_while(pending, Duration::from_millis(100), |p| p.is_none() && !metadata_shutdown.load(Ordering::Acquire)) else { break; };
-            let Some((query, results, roots)) = pending.take() else { continue; };
+            let Some((id, results, roots)) = pending.take() else { continue; };
             drop(pending);
-                            let mut details = HashMap::new();
-                            for entry in &results {
-                                if metadata_shutdown.load(Ordering::Acquire) || lock.lock().map(|p| p.is_some()).unwrap_or(true) { break; }
-                                let key = (entry.volume_id, entry.file_reference_number);
-                                let is_directory = entry.file_attributes & 0x10 != 0;
-                                let extension = std::path::Path::new(&entry.name).extension().and_then(|v| v.to_str());
-                                let _shell_icon_index = shell_icons::system_icon_index(extension, is_directory);
-                                if let Some((usn, loaded, cached)) = metadata_cache.get(&key) {
-                                    if *usn == entry.usn && loaded.elapsed() < Duration::from_secs(5) { details.insert(key, cached.clone()); continue; }
-                                }
-                                let Some(root) = roots.get(&entry.volume_id) else { continue; };
-                                let path = std::path::Path::new(root).join(entry.path.trim_start_matches('\\'));
-                                if let Ok(meta) = std::fs::metadata(path) {
-                                    let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|t| format_utc(t.as_secs()));
-                                    let detail = FileDetails { size: if meta.is_file() { Some(meta.len()) } else { None }, modified };
-                                    if metadata_cache.len() >= 4096 { metadata_cache.clear(); }
-                                    metadata_cache.insert(key, (entry.usn, Instant::now(), detail.clone()));
-                                    details.insert(key, detail);
-                                }
-                            }
-
-            if !lock.lock().map(|p| p.is_some()).unwrap_or(true) {
-                let _ = metadata_events.send(UiEvent::Metadata(query, details));
+            let mut details = HashMap::new();
+            let mut icons: HashMap<String, shell_icons::Pixels> = HashMap::new();
+            let mut last_update = Instant::now();
+            for entry in &results {
+                if metadata_shutdown.load(Ordering::Acquire) || metadata_generation.load(Ordering::Acquire) != id { break; }
+                let key = entry_key(entry);
+                let kind = file_kind_key(entry);
+                if icons.len() < shell_icons::CACHE_LIMIT && !icons.contains_key(&kind) {
+                    if let Some(pixels) = icon_cache.get(&kind) { icons.insert(kind, pixels); }
+                }
+                if let Some((usn, loaded, cached)) = metadata_cache.get(&key) {
+                    if *usn == entry.usn && loaded.elapsed() < Duration::from_secs(5) {
+                        details.insert(key, cached.clone()); continue;
+                    }
+                }
+                let Some(root) = roots.get(&entry.volume_id) else { continue; };
+                let path = format!("{}\\{}", root.trim_end_matches('\\'), entry.path.trim_start_matches('\\'));
+                let detail = match std::fs::symlink_metadata(path) {
+                    Ok(meta) => FileDetails {
+                        size: meta.is_file().then(|| meta.len()),
+                        modified: meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|t| t.as_secs()),
+                    },
+                    Err(_) => FileDetails { size: None, modified: None },
+                };
+                if metadata_cache.len() >= 4096 && !metadata_cache.contains_key(&key) {
+                    if let Some(old) = metadata_cache.keys().next().copied() { metadata_cache.remove(&old); }
+                }
+                metadata_cache.insert(key, (entry.usn, Instant::now(), detail.clone()));
+                details.insert(key, detail);
+                if last_update.elapsed() >= Duration::from_millis(120) && metadata_generation.load(Ordering::Acquire) == id {
+                    let _ = metadata_events.send(UiEvent::Metadata(id, details.clone(), icons.clone()));
+                    last_update = Instant::now();
+                }
+            }
+            if metadata_generation.load(Ordering::Acquire) == id && !metadata_shutdown.load(Ordering::Acquire) {
+                let _ = metadata_events.send(UiEvent::Metadata(id, details, icons));
             }
         }
+        #[cfg(windows)]
+        if com_initialized { unsafe { windows_sys::Win32::System::Com::CoUninitialize(); } }
     });
     let search_worker = thread::spawn(move || {
         while !search_shutdown.load(Ordering::Acquire) {
@@ -747,16 +875,20 @@ fn main() -> eframe::Result<()> {
             };
             if search_shutdown.load(Ordering::Acquire) { break; }
             match command {
-                WorkerCommand::Search(query, roots) => {
-                    let result = search_index.search(&query, 500);
+                WorkerCommand::Search(id, query, roots) => {
+                    if search_generation.load(Ordering::Acquire) != id { continue; }
+                    let result = search_index.search_cancellable(&query, 500, || {
+                        search_shutdown.load(Ordering::Acquire) || search_generation.load(Ordering::Acquire) != id
+                    });
+                    if search_generation.load(Ordering::Acquire) != id { continue; }
                     match result {
                         Ok(results) => {
-                            let _ = search_events.send(UiEvent::SearchResults(query.clone(), results.clone()));
+                            let _ = search_events.send(UiEvent::SearchResults(id, results.clone()));
                             let (lock, wake) = &*search_metadata;
-                            if let Ok(mut pending) = lock.lock() { *pending = Some((query, results, roots)); wake.notify_one(); }
+                            if let Ok(mut pending) = lock.lock() { *pending = Some((id, results, roots)); wake.notify_one(); }
 
                         }
-                        Err(error) => { let _ = search_events.send(UiEvent::Status(format!("Search failed: {error}"))); }
+                        Err(error) => { let _ = search_events.send(UiEvent::SearchError(id, format!("Search failed: {error}"))); }
                     }
                 }
             }
@@ -813,12 +945,19 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |creation_context| {
             if let Ok(mut context) = event_context.lock() { *context = Some(creation_context.egui_ctx.clone()); }
-            Ok(Box::new(RustSearchApp::new(command_tx, event_rx, tray_available, app_shutdown)))
+            let app = RustSearchApp::new(command_tx, event_rx, tray_available, app_shutdown, generation);
+            creation_context.egui_ctx.set_visuals(if app.dark_theme { egui::Visuals::dark() } else { egui::Visuals::light() });
+            Ok(Box::new(app))
         }),
     );
     shutdown.store(true, Ordering::Release);
     let deadline = Instant::now() + Duration::from_secs(3);
     while !(search_worker.is_finished() && indexing_worker.is_finished() && metadata_worker.is_finished()) && Instant::now() < deadline {
+        #[cfg(windows)]
+        {
+            cancel_worker_io(&indexing_worker);
+            cancel_worker_io(&metadata_worker);
+        }
         thread::sleep(Duration::from_millis(20));
     }
     if search_worker.is_finished() { let _ = search_worker.join(); }
@@ -826,3 +965,4 @@ fn main() -> eframe::Result<()> {
     if metadata_worker.is_finished() { let _ = metadata_worker.join(); }
     result
 }
+

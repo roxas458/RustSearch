@@ -99,7 +99,7 @@ fn parse_mixed_page(output: &[u8], start_usn: i64) -> Result<(i64, MixedJournalP
         let rest = &output[offset..];
         if rest.len() < 8 { return Err(NtfsError::MalformedBuffer); }
         let length = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
-        if length < 8 || length > rest.len() { return Err(NtfsError::MalformedBuffer); }
+        if length < 8 || length > rest.len() || length % 8 != 0 { return Err(NtfsError::MalformedBuffer); }
         let record = &rest[..length];
         match u16::from_le_bytes([record[4], record[5]]) {
             2 => page.v2.push(crate::parse_usn_record_v2(record)?),
@@ -301,7 +301,7 @@ mod win {
         };
         if ok == 0 {
             let error = std::io::Error::last_os_error();
-            if error.raw_os_error() == Some(ERROR_HANDLE_EOF) {
+            if code == FSCTL_ENUM_USN_DATA && error.raw_os_error() == Some(ERROR_HANDLE_EOF) {
                 return Ok(0);
             }
             return Err(NtfsError::WindowsApi {
@@ -310,6 +310,7 @@ mod win {
                 message: error.to_string(),
             });
         }
+        if returned as usize > output.len() { return Err(NtfsError::MalformedBuffer); }
         Ok(returned as usize)
     }
 
@@ -495,7 +496,11 @@ mod win {
             std::mem::size_of::<ReadUsnJournalDataV0>() as u32,
             output,
         )?;
-        parse_mixed_page(output.get(..returned).ok_or(NtfsError::MalformedBuffer)?, start_usn)
+        let (next, records) = parse_mixed_page(output.get(..returned).ok_or(NtfsError::MalformedBuffer)?, start_usn)?;
+        if next < start_usn || (next == start_usn && records.len() != 0) {
+            return Err(NtfsError::MalformedBuffer);
+        }
+        Ok((next, records))
     }
 
     pub fn read_journal_page(
@@ -521,7 +526,11 @@ mod win {
             std::mem::size_of::<ReadUsnJournalDataV0>() as u32,
             output,
         )?;
-        parse_mixed_page(output.get(..returned).ok_or(NtfsError::MalformedBuffer)?, start_usn)
+        let (next, records) = parse_mixed_page(output.get(..returned).ok_or(NtfsError::MalformedBuffer)?, start_usn)?;
+        if next < start_usn || (next == start_usn && records.len() != 0) {
+            return Err(NtfsError::MalformedBuffer);
+        }
+        Ok((next, records))
     }
 }
 
@@ -609,3 +618,4 @@ mod tests {
         assert!(matches!(discover_volumes(), Err(NtfsError::UnsupportedPlatform)));
     }
 }
+

@@ -1,45 +1,135 @@
-//! Windows Shell icon extraction with a bounded extension/type cache.
-#[cfg(windows)]
-mod platform {
-    use std::collections::HashMap;
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-    use std::sync::{Mutex, OnceLock};
-    use windows_sys::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_SYSICONINDEX, SHGFI_SMALLICON};
-    
-    static CACHE: OnceLock<Mutex<HashMap<String, i32>>> = OnceLock::new();
+//! Native Shell type icons. Only synthetic names are passed to Shell handlers.
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
-    /// Returns the Shell's system image-list index for a file extension or folder.
-    /// The cache is bounded and stores stable image-list indices, not HICON handles.
-    pub fn system_icon_index(extension: Option<&str>, directory: bool) -> Option<i32> {
-        let key = if directory { String::from("<folder>") }
-            else { extension.unwrap_or("").to_ascii_lowercase() };
-        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Ok(guard) = cache.lock() {
-            if let Some(index) = guard.get(&key) { return Some(*index); }
-        }
+pub const ICON_SIZE: usize = 16;
+pub const CACHE_LIMIT: usize = 256;
+pub type Pixels = Arc<Vec<u8>>;
 
-        let sample = if directory { String::from("C:\\") }
-            else if key.is_empty() { String::from("C:\\rustsearch-file") }
-            else { format!("C:\\rustsearch-file.{}", key.trim_start_matches('.')) };
-        let wide: Vec<u16> = OsStr::new(&sample).encode_wide().chain(Some(0)).collect();
-        let mut info: SHFILEINFOW = unsafe { std::mem::zeroed() };
-        let result = unsafe {
-            SHGetFileInfoW(wide.as_ptr(), if directory { 0x10 } else { 0 }, &mut info, std::mem::size_of::<SHFILEINFOW>() as u32,
-                SHGFI_SYSICONINDEX | SHGFI_SMALLICON)
-        };
-        if result == 0 { return None; }
-        let index = info.iIcon;
-        if let Ok(mut guard) = cache.lock() {
-            if guard.len() >= 512 { guard.clear(); }
-            guard.insert(key, index);
+pub fn key(name: &str, directory: bool) -> String {
+    if directory { return "<folder>".into(); }
+    let extension = std::path::Path::new(name).extension().and_then(|v| v.to_str()).unwrap_or("");
+    if extension.len() > 64 || extension.chars().any(|ch| matches!(ch, '\\' | '/' | ':' | '\0')) {
+        String::new()
+    } else {
+        extension.to_lowercase()
+    }
+}
+
+// Owned by the metadata worker; both positive and negative lookups are cached.
+#[derive(Default)]
+pub struct IconCache {
+    entries: HashMap<String, Option<Pixels>>,
+    order: VecDeque<String>,
+}
+
+impl IconCache {
+    pub fn get(&mut self, key: &str) -> Option<Pixels> {
+        if let Some(value) = self.entries.get(key) {
+            let value = value.clone();
+            self.order.retain(|old| old != key);
+            self.order.push_back(key.to_owned());
+            return value;
         }
-        Some(index)
+        let value = platform::extract(key).map(Arc::new);
+        if self.entries.len() >= CACHE_LIMIT {
+            if let Some(old) = self.order.pop_front() { self.entries.remove(&old); }
+        }
+        self.entries.insert(key.to_owned(), value.clone());
+        self.order.push_back(key.to_owned());
+        value
     }
 }
 
 #[cfg(windows)]
-pub use platform::system_icon_index;
+mod platform {
+    use super::ICON_SIZE;
+    use std::{ffi::c_void, mem::{size_of, zeroed}, ptr::null_mut};
+    use windows_sys::Win32::{
+        Graphics::Gdi::{CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
+            SelectObject, BITMAPINFO, BI_RGB, DIB_RGB_COLORS},
+        UI::{Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_SYSICONINDEX, SHGFI_SMALLICON,
+            SHGFI_USEFILEATTRIBUTES}, WindowsAndMessaging::{DestroyIcon, DrawIconEx, DI_NORMAL, HICON}},
+    };
+
+    #[link(name = "comctl32")]
+    extern "system" {
+        fn ImageList_GetIcon(list: *mut c_void, index: i32, flags: u32) -> HICON;
+    }
+
+    pub fn extract(key: &str) -> Option<Vec<u8>> {
+        let directory = key == "<folder>";
+        let sample = if directory { "rustsearch-folder".to_owned() }
+            else if key.is_empty() { "rustsearch-file".to_owned() }
+            else { format!("rustsearch-file.{key}") };
+        let wide: Vec<u16> = sample.encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            let mut info: SHFILEINFOW = zeroed();
+            let list = SHGetFileInfoW(wide.as_ptr(), if directory { 0x10 } else { 0x80 },
+                &mut info, size_of::<SHFILEINFOW>() as u32,
+                SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES);
+            if list == 0 { return None; }
+            // System-owned list: never destroy it. GetIcon returns an owned copy.
+            let icon = ImageList_GetIcon(list as *mut c_void, info.iIcon, 0);
+            if icon.is_null() { return None; }
+            let pixels = render(icon);
+            DestroyIcon(icon);
+            pixels
+        }
+    }
+
+    unsafe fn render(icon: HICON) -> Option<Vec<u8>> {
+        let dc = CreateCompatibleDC(null_mut());
+        if dc.is_null() { return None; }
+        let mut info: BITMAPINFO = zeroed();
+        info.bmiHeader.biSize = size_of::<windows_sys::Win32::Graphics::Gdi::BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = ICON_SIZE as i32;
+        info.bmiHeader.biHeight = -(ICON_SIZE as i32);
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        let mut bits: *mut c_void = null_mut();
+        let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if bitmap.is_null() || bits.is_null() {
+            if !bitmap.is_null() { DeleteObject(bitmap); }
+            DeleteDC(dc);
+            return None;
+        }
+        let previous = SelectObject(dc, bitmap);
+        if previous.is_null() || previous as isize == -1 {
+            DeleteObject(bitmap); DeleteDC(dc); return None;
+        }
+        // Render over black and white to recover transparency for both alpha
+        // icons and legacy AND-mask icons, without trusting unused BGRA bytes.
+        let len = ICON_SIZE * ICON_SIZE * 4;
+        let draw = |background: u8| -> Option<Vec<u8>> {
+            std::ptr::write_bytes(bits.cast::<u8>(), background, len);
+            if DrawIconEx(dc, 0, 0, icon, ICON_SIZE as i32, ICON_SIZE as i32,
+                0, null_mut(), DI_NORMAL) == 0 { return None; }
+            // GDI may batch writes to DIB memory.
+            windows_sys::Win32::Graphics::Gdi::GdiFlush();
+            Some(std::slice::from_raw_parts(bits.cast::<u8>(), len).to_vec())
+        };
+        let black = draw(0);
+        let white = draw(255);
+        SelectObject(dc, previous);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        let (black, white) = (black?, white?);
+        let mut rgba = Vec::with_capacity(len);
+        for (b, w) in black.chunks_exact(4).zip(white.chunks_exact(4)) {
+            let transparency = (0..3).map(|i| w[i].saturating_sub(b[i]) as u16).sum::<u16>() / 3;
+            let alpha = 255 - transparency;
+            for i in [2, 1, 0] {
+                rgba.push(if alpha == 0 { 0 } else { ((b[i] as u16 * 255 / alpha).min(255)) as u8 });
+            }
+            rgba.push(alpha as u8);
+        }
+        Some(rgba)
+    }
+}
 
 #[cfg(not(windows))]
-pub fn system_icon_index(_extension: Option<&str>, _directory: bool) -> Option<i32> { None }
+mod platform {
+    pub fn extract(_: &str) -> Option<Vec<u8>> { None }
+}

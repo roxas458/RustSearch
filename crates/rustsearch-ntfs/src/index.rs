@@ -470,7 +470,9 @@ impl IndexStore {
             if let Some(previous) = cursors.get(key.as_slice()).map_err(db_error)? {
                 let p = previous.value();
                 if p.len() != 25 || u64::from_le_bytes(p[..8].try_into().unwrap()) != checkpoint.journal_id
-                    || i64::from_le_bytes(p[8..16].try_into().unwrap()) > checkpoint.last_usn {
+                    || i64::from_le_bytes(p[8..16].try_into().unwrap()) > checkpoint.last_usn
+                    || u64::from_le_bytes(p[16..24].try_into().unwrap()) > checkpoint.next_file_reference_number
+                    || (p[24] != 0 && !checkpoint.mft_complete) {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "journal changed or cursor regressed"));
                 }
             }
@@ -523,11 +525,11 @@ impl IndexStore {
 
     fn search_subtree_snapshot(read: &redb::ReadTransaction, volume_id: u64, root: FileReferenceNumber,
         query: &str, limit: usize) -> io::Result<Vec<UnifiedEntry>> {
-        Ok(Self::search_subtree_paths(read, volume_id, root, query, limit, "")?.into_iter().map(|(entry, _)| entry).collect())
+        Ok(Self::search_subtree_paths(read, volume_id, root, query, limit, "", &|| false)?.into_iter().map(|(entry, _)| entry).collect())
     }
 
     fn search_subtree_paths(read: &redb::ReadTransaction, volume_id: u64, root: FileReferenceNumber,
-        query: &str, limit: usize, prefix: &str) -> io::Result<Vec<(UnifiedEntry, String)>> {
+        query: &str, limit: usize, prefix: &str, cancelled: &impl Fn() -> bool) -> io::Result<Vec<(UnifiedEntry, String)>> {
         let mut results = Vec::with_capacity(limit.min(256));
         if limit == 0 { return Ok(results); }
         let parents = read.open_table(UNIFIED_PARENTS).map_err(db_error)?;
@@ -537,6 +539,7 @@ impl IndexStore {
         let mut active = std::collections::HashSet::new();
         active.insert(root);
         while let Some((parent, after, path)) = stack.last_mut() {
+            if cancelled() { return Err(io::Error::from(io::ErrorKind::Interrupted)); }
             let prefix = Self::key128(volume_id, *parent);
             let mut lower = prefix.to_vec();
             let mut upper = prefix.to_vec();
@@ -578,6 +581,11 @@ impl IndexStore {
 
     /// Search the unified index without truncating file identifiers.
     pub fn search_unified(&self, query: &str, limit: usize) -> io::Result<Vec<(UnifiedEntry, String)>> {
+        self.search_unified_cancellable(query, limit, &|| false)
+    }
+
+    fn search_unified_cancellable(&self, query: &str, limit: usize, cancelled: &impl Fn() -> bool) -> io::Result<Vec<(UnifiedEntry, String)>> {
+        if cancelled() { return Err(io::Error::from(io::ErrorKind::Interrupted)); }
         let query = query.trim().replace('/', "\\").to_lowercase();
         if query.is_empty() || limit == 0 { return Ok(Vec::new()); }
         let read = self.db.begin_read().map_err(db_error)?;
@@ -600,8 +608,10 @@ impl IndexStore {
             let (Some(volume), Some(root)) = (volume, root) else {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid subtree scope"));
             };
-            let scoped = Self::search_subtree_snapshot(&read, volume, root, filter, limit)?;
+            let scoped = Self::search_subtree_paths(&read, volume, root, filter, limit, "", cancelled)?;
+            let scoped = scoped.into_iter().map(|(entry, _)| entry);
             for entry in scoped {
+                if cancelled() { return Err(io::Error::from(io::ErrorKind::Interrupted)); }
                 let mut parts = vec![entry.name.clone()];
                 let mut visited = std::collections::HashSet::new();
                 visited.insert(entry.file_reference_number);
@@ -646,6 +656,7 @@ impl IndexStore {
                 names.range(low.as_slice()..high.as_slice()).map_err(db_error)?
             };
             for item in candidates {
+                if cancelled() { return Err(io::Error::from(io::ErrorKind::Interrupted)); }
                 let (posting, _) = item.map_err(db_error)?;
                 let p = posting.value();
                 if p.len() < 25 { return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid name posting")); }
@@ -669,7 +680,7 @@ impl IndexStore {
                 prefix.reverse();
                 let prefix = prefix.join("\\");
                 // Filter on the complete path during traversal, not after applying the limit.
-                let scoped = Self::search_subtree_paths(&read, volume, root, needle, limit, &prefix)?;
+                let scoped = Self::search_subtree_paths(&read, volume, root, needle, limit, &prefix, cancelled)?;
                 for (entry, path) in scoped {
                     if seen.insert((volume, entry.file_reference_number)) {
                         results.push((entry, path));
@@ -723,6 +734,7 @@ impl IndexStore {
         // Cache only within this read snapshot; renames cannot leave stale paths.
         let mut ancestors: std::collections::HashMap<(u64, u128), Option<(String, u128)>> = std::collections::HashMap::new();
         for item in &mut candidates {
+            if cancelled() { return Err(io::Error::from(io::ErrorKind::Interrupted)); }
             let (posting, _) = item.map_err(db_error)?;
             let p = posting.value();
             if p.len() < 25 { return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid unified posting")); }
@@ -924,7 +936,7 @@ impl IndexStore {
         };
         if !saved.mft_complete
             || saved.journal_id != journal.journal_id
-            || saved.last_usn < journal.lowest_valid_usn
+            || saved.last_usn < journal.lowest_valid_usn.max(journal.first_usn)
             || saved.last_usn > journal.next_usn
         {
             return Ok(JournalState::FullRescanRequired);
@@ -941,7 +953,12 @@ impl IndexStore {
     /// contain a path separator use a bounded-memory scan and resolve paths
     /// lazily from parent FRNs.
     pub fn search(&self, query: &str, limit: usize) -> io::Result<Vec<IndexedEntry>> {
-        self.search_unified(query, limit)?.into_iter().map(|(entry, path)| {
+        self.search_cancellable(query, limit, || false)
+    }
+
+    /// Abort a superseded query without returning a partial result.
+    pub fn search_cancellable(&self, query: &str, limit: usize, cancelled: impl Fn() -> bool) -> io::Result<Vec<IndexedEntry>> {
+        self.search_unified_cancellable(query, limit, &cancelled)?.into_iter().map(|(entry, path)| {
             Ok(IndexedEntry {
                 volume_id: entry.volume_id,
                 file_reference_number: entry.file_reference_number,
@@ -1158,3 +1175,4 @@ mod tests {
         let _ = fs::remove_file(path);
     }
 }
+
