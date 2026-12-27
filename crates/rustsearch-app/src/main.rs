@@ -74,7 +74,7 @@ impl eframe::App for RustSearchApp {
             let response = ui.add_sized(
                 [ui.available_width(), 42.0],
                 egui::TextEdit::singleline(&mut self.query)
-                    .hint_text("Type a filename or its beginning…")
+                    .hint_text("Search files…  name:report  path:Users\\Documents")
                     .font(egui::TextStyle::Heading),
             );
             if response.changed() {
@@ -119,19 +119,39 @@ impl eframe::App for RustSearchApp {
                         ui.strong("Open");
                         ui.end_row();
                         for entry in &self.results {
-                            ui.label(&entry.name);
-                            ui.label(&entry.path);
                             let root = self.volume_roots.get(&entry.volume_id).cloned().unwrap_or_default();
+                            let full_path = format!("{}\\{}", root.trim_end_matches('\\'), entry.path);
+                            let name_response = ui.label(&entry.name);
+                            name_response.context_menu(|ui| {
+                                if ui.button("Open").clicked() {
+                                    if entry.file_attributes & 0x10 != 0 {
+                                        let _ = Command::new("explorer.exe").arg(&full_path).spawn();
+                                    } else {
+                                        let _ = Command::new("explorer.exe").arg(format!("/select,{}", full_path)).spawn();
+                                    }
+                                    ui.close();
+                                }
+                                if ui.button("Open containing folder").clicked() {
+                                    let _ = Command::new("explorer.exe").arg("/select,").arg(&full_path).spawn();
+                                    ui.close();
+                                }
+                                if ui.button("Copy full path").clicked() {
+                                    ui.ctx().copy_text(full_path.clone());
+                                    ui.close();
+                                }
+                                if ui.button("Copy filename").clicked() {
+                                    ui.ctx().copy_text(entry.name.clone());
+                                    ui.close();
+                                }
+                            });
+                            ui.label(&entry.path);
                             ui.label(if root.is_empty() { format!("{:08X}", entry.volume_id) } else { root.clone() });
                             ui.label(format!("{:X}", entry.file_reference_number));
-                            let full_path = format!("{}\\{}", root.trim_end_matches('\\'), entry.path);
                             if ui.small_button("Open").clicked() && !root.is_empty() {
                                 if entry.file_attributes & 0x10 != 0 {
                                     let _ = Command::new("explorer.exe").arg(&full_path).spawn();
                                 } else {
-                                    let _ = Command::new("explorer.exe")
-                                        .arg(format!("/select,{}", full_path))
-                                        .spawn();
+                                    let _ = Command::new("explorer.exe").arg(format!("/select,{}", full_path)).spawn();
                                 }
                             }
                             ui.end_row();
