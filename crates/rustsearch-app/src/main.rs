@@ -186,8 +186,8 @@ impl eframe::App for RustSearchApp {
             if response.changed() {
                 self.results.clear(); self.details.clear(); self.selected_result = 0;
                 self.generation.fetch_add(1, Ordering::AcqRel);
-                self.search_pending = !self.query.trim().is_empty();
-                self.pending_search = self.search_pending.then(|| Instant::now() + Duration::from_millis(90));
+                self.search_pending = false;
+                self.pending_search = (!self.query.trim().is_empty()).then(|| Instant::now() + Duration::from_millis(90));
                 ctx.request_repaint_after(Duration::from_millis(90));
             }
             if !self.results.is_empty() && response.has_focus() && ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
@@ -205,7 +205,7 @@ impl eframe::App for RustSearchApp {
                     }
                 }
             }
-            if self.pending_search.is_some_and(|deadline| Instant::now() >= deadline) {
+            if !self.search_pending && self.pending_search.is_some_and(|deadline| Instant::now() >= deadline) {
                 if !self.query.trim().is_empty() {
                     let id = self.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
                     match self.command_tx.try_send(WorkerCommand::Search(id, self.query.clone(), self.volume_roots.clone())) {
@@ -706,6 +706,7 @@ fn sync_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
                         last_update = Instant::now();
                     }
                     if page_completed {
+                        send(format!("{}: index live", volume.drive));
                         progress.remove(&volume_id);
                         break;
                     }
@@ -780,7 +781,7 @@ fn run_indexing(index: Arc<IndexStore>, events: mpsc::Sender<UiEvent>, shutdown:
                         let _ = events.send(UiEvent::Volumes(roots.clone()));
                         let _ = events.send(UiEvent::IndexChanged);
                     }
-                    if found.is_empty() && !volumes.is_empty() {
+                    if found.is_empty() && (!volumes.is_empty() || last_count.is_none()) {
                         let _ = events.send(UiEvent::Status("No accessible fixed NTFS volumes found.".into()));
                     }
                     progress.retain(|id, _| roots.contains_key(id));
