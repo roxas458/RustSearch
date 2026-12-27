@@ -35,6 +35,17 @@ pub struct EnumerationCheckpoint {
     pub high_usn: i64,
 }
 
+impl EnumerationCheckpoint {
+    /// Start a complete MFT pass up to the journal's current high-water mark.
+    pub fn from_journal(journal: UsnJournalInfo) -> Self {
+        Self {
+            next_file_reference_number: 0,
+            low_usn: 0,
+            high_usn: journal.next_usn,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnumerationStats {
     pub records_seen: u64,
@@ -271,14 +282,14 @@ mod win {
         let handle = open_volume(volume)?;
         let mut data = QueryUsnJournalDataV0::default();
         let mut output = [0u8; std::mem::size_of::<QueryUsnJournalDataV0>()];
-        ioctl(
+        let returned = ioctl(
             &handle,
             FSCTL_QUERY_USN_JOURNAL,
             null(),
             0,
             &mut output,
         )?;
-        if output.len() < std::mem::size_of::<QueryUsnJournalDataV0>() {
+        if returned < std::mem::size_of::<QueryUsnJournalDataV0>() {
             return Err(NtfsError::MalformedBuffer);
         }
         unsafe {
