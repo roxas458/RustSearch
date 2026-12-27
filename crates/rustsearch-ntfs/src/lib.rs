@@ -160,6 +160,40 @@ fn read_i64(b: &[u8], o: usize) -> Option<i64> { Some(i64::from_le_bytes(b.get(o
 mod tests {
     use super::*;
 
+
+    #[test]
+    fn parses_v3_128_bit_file_reference_and_name() {
+        let name: Vec<u16> = "Folder".encode_utf16().collect();
+        let name_bytes: Vec<u8> = name.iter().flat_map(|c| c.to_le_bytes()).collect();
+        let len = 76 + name_bytes.len();
+        let mut bytes = vec![0u8; len];
+        bytes[0..4].copy_from_slice(&(len as u32).to_le_bytes());
+        bytes[4..6].copy_from_slice(&3u16.to_le_bytes());
+        bytes[8..24].copy_from_slice(&0x112233445566778899aabbccddeeff00u128.to_le_bytes());
+        bytes[24..40].copy_from_slice(&7u128.to_le_bytes());
+        bytes[72..74].copy_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        bytes[74..76].copy_from_slice(&76u16.to_le_bytes());
+        bytes[76..].copy_from_slice(&name_bytes);
+        let parsed = parse_usn_record_v3(&bytes).unwrap();
+        assert_eq!(parsed.file_reference_number, 0x112233445566778899aabbccddeeff00u128);
+        assert_eq!(parsed.file_name, "Folder");
+    }
+
+    #[test]
+    fn parses_v4_extent_records_without_filename() {
+        let mut bytes = vec![0u8; 80];
+        bytes[0..4].copy_from_slice(&80u32.to_le_bytes());
+        bytes[4..6].copy_from_slice(&4u16.to_le_bytes());
+        bytes[8..24].copy_from_slice(&9u128.to_le_bytes());
+        bytes[24..40].copy_from_slice(&2u128.to_le_bytes());
+        bytes[60..62].copy_from_slice(&1u16.to_le_bytes());
+        bytes[62..64].copy_from_slice(&16u16.to_le_bytes());
+        bytes[64..72].copy_from_slice(&123i64.to_le_bytes());
+        bytes[72..80].copy_from_slice(&456i64.to_le_bytes());
+        let parsed = parse_usn_record_v4(&bytes).unwrap();
+        assert_eq!(parsed.extents, vec![UsnExtent { offset: 123, length: 456 }]);
+    }
+
     #[test]
     fn rejects_short_input() {
         assert_eq!(parse_usn_record_v2(&[0; 20]), Err(UsnParseError::HeaderTooSmall));
@@ -191,6 +225,8 @@ mod tests {
 
 mod windows;
 mod index;
+
+pub use self::{parse_usn_record_v3, parse_usn_record_v4, UsnExtent, UsnRecordV3, UsnRecordV4};
 
 pub use windows::{
     discover_volumes,
