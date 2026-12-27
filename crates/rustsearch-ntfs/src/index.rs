@@ -525,11 +525,11 @@ impl IndexStore {
 
     fn search_subtree_snapshot(read: &redb::ReadTransaction, volume_id: u64, root: FileReferenceNumber,
         query: &str, limit: usize) -> io::Result<Vec<UnifiedEntry>> {
-        Ok(Self::search_subtree_paths(read, volume_id, root, query, limit, "", &|| false)?.into_iter().map(|(entry, _)| entry).collect())
+        Ok(Self::search_subtree_paths(read, volume_id, root, query, limit, "", &|| false, &|_| true)?.into_iter().map(|(entry, _)| entry).collect())
     }
 
     fn search_subtree_paths(read: &redb::ReadTransaction, volume_id: u64, root: FileReferenceNumber,
-        query: &str, limit: usize, prefix: &str, cancelled: &impl Fn() -> bool) -> io::Result<Vec<(UnifiedEntry, String)>> {
+        query: &str, limit: usize, prefix: &str, cancelled: &impl Fn() -> bool, accept: &impl Fn(&UnifiedEntry) -> bool) -> io::Result<Vec<(UnifiedEntry, String)>> {
         let mut results = Vec::with_capacity(limit.min(256));
         if limit == 0 { return Ok(results); }
         let parents = read.open_table(UNIFIED_PARENTS).map_err(db_error)?;
@@ -567,7 +567,7 @@ impl IndexStore {
             }
             let child_path = if path.is_empty() { entry.name.clone() } else { format!("{}\\{}", path, entry.name) };
             let directory = entry.file_attributes & 0x10 != 0;
-            if child_path.to_lowercase().contains(&needle) {
+            if child_path.to_lowercase().contains(&needle) && accept(&entry) {
                 results.push((entry, child_path.clone()));
                 if results.len() >= limit { break; }
             }
@@ -581,13 +581,13 @@ impl IndexStore {
 
     /// Search the unified index without truncating file identifiers.
     pub fn search_unified(&self, query: &str, limit: usize) -> io::Result<Vec<(UnifiedEntry, String)>> {
-        self.search_unified_cancellable(query, limit, &|| false)
+        self.search_unified_cancellable(query, limit, &|| false, &|_| true)
     }
 
-    fn search_unified_cancellable(&self, query: &str, limit: usize, cancelled: &impl Fn() -> bool) -> io::Result<Vec<(UnifiedEntry, String)>> {
+    fn search_unified_cancellable(&self, query: &str, limit: usize, cancelled: &impl Fn() -> bool, accept: &impl Fn(&UnifiedEntry) -> bool) -> io::Result<Vec<(UnifiedEntry, String)>> {
         if cancelled() { return Err(io::Error::from(io::ErrorKind::Interrupted)); }
         let query = query.trim().replace('/', "\\").to_lowercase();
-        if query.is_empty() || limit == 0 { return Ok(Vec::new()); }
+        if limit == 0 { return Ok(Vec::new()); }
         let read = self.db.begin_read().map_err(db_error)?;
         let entries = read.open_table(MIGRATED).map_err(db_error)?;
         let names = read.open_table(MIGRATED_NAMES).map_err(db_error)?;
@@ -596,8 +596,8 @@ impl IndexStore {
             else if let Some(q) = query.strip_prefix("path:") { (2, q) }
             else if let Some(q) = query.strip_prefix("name:") { (0, q) }
             else if query.contains('\\') { (2, query.as_str()) }
-            else { (0, query.as_str()) };
-        if needle.is_empty() { return Ok(results); }
+            else { (1, query.as_str()) };
+        if needle.is_empty() && !query.is_empty() { return Ok(results); }
         // Explicit scoped queries use the parent index rather than scanning names.
         // Syntax: subtree:<volume-id>:<decimal-frn>:<relative-path>
         if let Some(scope) = query.strip_prefix("subtree:") {
@@ -608,7 +608,7 @@ impl IndexStore {
             let (Some(volume), Some(root)) = (volume, root) else {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid subtree scope"));
             };
-            let scoped = Self::search_subtree_paths(&read, volume, root, filter, limit, "", cancelled)?;
+            let scoped = Self::search_subtree_paths(&read, volume, root, filter, limit, "", cancelled, accept)?;
             let scoped = scoped.into_iter().map(|(entry, _)| entry);
             for entry in scoped {
                 if cancelled() { return Err(io::Error::from(io::ErrorKind::Interrupted)); }
@@ -684,7 +684,7 @@ impl IndexStore {
                 prefix.reverse();
                 let prefix = prefix.join("\\");
                 // Filter on the complete path during traversal, not after applying the limit.
-                let scoped = Self::search_subtree_paths(&read, volume, root, needle, limit, &prefix, cancelled)?;
+                let scoped = Self::search_subtree_paths(&read, volume, root, needle, limit, &prefix, cancelled, accept)?;
                 for (entry, path) in scoped {
                     if seen.insert((volume, entry.file_reference_number)) {
                         results.push((entry, path));
@@ -749,7 +749,7 @@ impl IndexStore {
             let row = entries.get(key).map_err(db_error)?
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "dangling unified posting"))?;
             let entry = UnifiedEntry::decode(volume, frn, row.value())?;
-            if mode == 1 && !entry.name.to_lowercase().contains(needle) { continue; }
+            if !accept(&entry) || (mode == 1 && !entry.name.to_lowercase().contains(needle)) { continue; }
             let mut parts = vec![entry.name.clone()];
             let mut visited = std::collections::HashSet::new();
             visited.insert(frn);
@@ -965,7 +965,11 @@ impl IndexStore {
 
     /// Abort a superseded query without returning a partial result.
     pub fn search_cancellable(&self, query: &str, limit: usize, cancelled: impl Fn() -> bool) -> io::Result<Vec<IndexedEntry>> {
-        self.search_unified_cancellable(query, limit, &cancelled)?.into_iter().map(|(entry, path)| {
+        self.search_filtered(query, limit, cancelled, |_| true)
+    }
+
+    pub fn search_filtered(&self, query: &str, limit: usize, cancelled: impl Fn() -> bool, accept: impl Fn(&UnifiedEntry) -> bool) -> io::Result<Vec<IndexedEntry>> {
+        self.search_unified_cancellable(query, limit, &cancelled, &accept)?.into_iter().map(|(entry, path)| {
             Ok(IndexedEntry {
                 volume_id: entry.volume_id,
                 file_reference_number: entry.file_reference_number,
