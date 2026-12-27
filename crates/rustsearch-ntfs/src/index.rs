@@ -417,10 +417,22 @@ impl IndexStore {
             else if query.contains('\\') { (2, query.as_str()) }
             else { (0, query.as_str()) };
         if needle.is_empty() { return Ok(results); }
+        let grams = read.open_table(MIGRATED_GRAMS).map_err(db_error)?;
+        let query_grams = Self::grams(needle);
         let mut upper = needle.as_bytes().to_vec();
         upper.push(255);
+        let mut gram_prefix = Vec::new();
+        let mut gram_upper = Vec::new();
+        if mode == 1 && !query_grams.is_empty() {
+            gram_prefix.extend_from_slice(query_grams[0].as_bytes());
+            gram_prefix.push(0);
+            gram_upper.extend_from_slice(query_grams[0].as_bytes());
+            gram_upper.push(1);
+        }
         let mut candidates = if mode == 0 {
             names.range(needle.as_bytes()..upper.as_slice()).map_err(db_error)?
+        } else if !gram_prefix.is_empty() {
+            grams.range(gram_prefix.as_slice()..gram_upper.as_slice()).map_err(db_error)?
         } else {
             names.iter().map_err(db_error)?
         };
