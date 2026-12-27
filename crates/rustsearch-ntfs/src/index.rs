@@ -11,6 +11,7 @@ use crate::{UsnJournalInfo, UsnRecordV2};
 
 const ENTRIES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("entries");
 const NAMES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("names");
+const NGRAMS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("ngrams");
 const CHECKPOINTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("checkpoints");
 const FILE_DELETE: u32 = 0x0000_0200;
 const RENAME_OLD_NAME: u32 = 0x0000_1000;
@@ -54,6 +55,20 @@ impl IndexStore {
         let mut key = [0u8; 16];
         key[..8].copy_from_slice(&volume_id.to_be_bytes());
         key[8..].copy_from_slice(&frn.to_be_bytes());
+        key
+    }
+
+    fn grams(name: &str) -> Vec<String> {
+        let chars: Vec<char> = name.to_lowercase().chars().collect();
+        if chars.len() < 3 { return Vec::new(); }
+        chars.windows(3).map(|w| w.iter().collect())
+            .collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+    }
+
+    fn gram_key(gram: &str, volume_id: u64, frn: u64) -> Vec<u8> {
+        let mut key = gram.as_bytes().to_vec();
+        key.push(0);
+        key.extend_from_slice(&Self::key(volume_id, frn));
         key
     }
 
@@ -103,6 +118,7 @@ impl IndexStore {
         {
             let mut entries = write.open_table(ENTRIES).map_err(db_error)?;
             let mut names = write.open_table(NAMES).map_err(db_error)?;
+            let mut ngrams = write.open_table(NGRAMS).map_err(db_error)?;
             let mut checkpoints = write.open_table(CHECKPOINTS).map_err(db_error)?;
             for record in records {
                 // Keep the old row until the paired NEW_NAME record arrives.
@@ -115,6 +131,10 @@ impl IndexStore {
                     let old_entry = Self::decode(volume_id, record.file_reference_number, old.value())?;
                     let old_name_key = Self::name_key(&old_entry.name, volume_id, record.file_reference_number);
                     names.remove(old_name_key.as_slice()).map_err(db_error)?;
+                    for gram in Self::grams(&old_entry.name) {
+                        let gram_key = Self::gram_key(&gram, volume_id, record.file_reference_number);
+                        ngrams.remove(gram_key.as_slice()).map_err(db_error)?;
+                    }
                 }
                 if record.reason & FILE_DELETE != 0 {
                     entries.remove(key.as_slice()).map_err(db_error)?;
@@ -131,6 +151,10 @@ impl IndexStore {
                 let name_key = Self::name_key(&entry.name, volume_id, entry.file_reference_number);
                 entries.insert(key.as_slice(), encoded.as_slice()).map_err(db_error)?;
                 names.insert(name_key.as_slice(), &[][..]).map_err(db_error)?;
+                for gram in Self::grams(&entry.name) {
+                    let gram_key = Self::gram_key(&gram, volume_id, entry.file_reference_number);
+                    ngrams.insert(gram_key.as_slice(), &[][..]).map_err(db_error)?;
+                }
             }
             let mut bytes = Vec::with_capacity(25);
             bytes.extend_from_slice(&checkpoint.journal_id.to_le_bytes());
