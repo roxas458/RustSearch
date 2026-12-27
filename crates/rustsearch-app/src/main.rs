@@ -635,7 +635,7 @@ fn run_indexing(index: Arc<IndexStore>, events: mpsc::Sender<UiEvent>, shutdown:
 fn ensure_elevated() -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK, SW_SHOWNORMAL};
 
     // Avoid an elevation loop if Windows starts the relaunch with the marker.
     if std::env::args_os().any(|arg| arg == "--elevated-relaunch") {
@@ -660,7 +660,10 @@ fn ensure_elevated() -> Result<(), String> {
         )
     };
     if (result as isize) <= 32 {
-        return Err("Windows did not start the elevated RustSearch process (UAC may have been cancelled).".into());
+        let title: Vec<u16> = "RustSearch".encode_utf16().chain(Some(0)).collect();
+        let message: Vec<u16> = "Administrator permission is required to index NTFS volumes. Restart RustSearch and approve the Windows UAC prompt.".encode_utf16().chain(Some(0)).collect();
+        unsafe { MessageBoxW(std::ptr::null_mut(), message.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING); }
+        return Err("Administrator permission was not granted; NTFS indexing was not started.".into());
     }
     Ok(())
 }
