@@ -1,0 +1,15 @@
+[package]
+name = "rustsearch-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "rustsearch"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+rustsearch-core = { path = "../rustsearch-core" }
+rustsearch-ntfs = { path = "../rustsearch-ntfs" }
