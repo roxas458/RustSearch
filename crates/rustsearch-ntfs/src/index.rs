@@ -136,7 +136,7 @@ impl IndexStore {
             for record in records {
                 let key = Self::key128(volume_id, record.file_reference_number);
                 if let Some(old) = entries.get(key.as_slice()).map_err(db_error)? {
-                    if record.usn <= i64::from_le_bytes(old.value()[32..40].try_into().unwrap_or([0; 8])) {
+                    if record.usn <= i64::from_le_bytes(old.value()[16..24].try_into().unwrap_or([0; 8])) {
                         continue;
                     }
                 }
@@ -525,6 +525,57 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].name, "Report.pdf");
         assert_eq!(results[0].path, "Users\\Documents\\Report.pdf");
+        drop(index);
+        let _ = fs::remove_file(path);
+    }
+
+
+    #[test]
+    fn v3_records_keep_full_128_bit_identifiers() {
+        let path = temp_path();
+        let _ = fs::remove_file(&path);
+        let index = IndexStore::open(&path).unwrap();
+        let frn = 0x112233445566778899aabbccddeeff00u128;
+        let record = UsnRecordV3 {
+            file_reference_number: frn,
+            parent_file_reference_number: 7,
+            usn: 10,
+            timestamp: 0,
+            reason: 0x100,
+            file_attributes: 0,
+            file_name: "LargeVolume.txt".into(),
+        };
+        index.apply_v3_records(12, &[record]).unwrap();
+        let read = index.db.begin_read().unwrap();
+        let table = read.open_table(ENTRIES_128).unwrap();
+        let key = IndexStore::key128(12, frn);
+        assert!(table.get(key.as_slice()).unwrap().is_some());
+        drop(table);
+        drop(read);
+        drop(index);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn v4_extent_updates_are_separate_from_filename_entries() {
+        let path = temp_path();
+        let _ = fs::remove_file(&path);
+        let index = IndexStore::open(&path).unwrap();
+        let record = UsnRecordV4 {
+            file_reference_number: 99,
+            parent_file_reference_number: 2,
+            usn: 11,
+            reason: 0x800,
+            source_info: 0,
+            remaining_extents: 0,
+            extents: vec![crate::UsnExtent { offset: 4096, length: 512 }],
+        };
+        index.apply_v4_extents(12, &[record]).unwrap();
+        let read = index.db.begin_read().unwrap();
+        let table = read.open_table(EXTENTS_128).unwrap();
+        assert!(table.get(IndexStore::key128(12, 99).as_slice()).unwrap().is_some());
+        drop(table);
+        drop(read);
         drop(index);
         let _ = fs::remove_file(path);
     }
