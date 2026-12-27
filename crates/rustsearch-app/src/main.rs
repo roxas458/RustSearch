@@ -205,6 +205,7 @@ impl eframe::App for RustSearchApp {
             });
         });
 
+        #[cfg(windows)]
         if ctx.input(|input| input.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
