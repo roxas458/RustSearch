@@ -370,11 +370,32 @@ fn localized_status(status: &str, language: Language) -> String {
 }
 
 fn open_path_async(path: String) {
-    // Keep shell startup off the GUI thread. Explorer opens the associated
-    // file or directory rather than selecting the file in its parent folder.
+    // Launch through the Windows shell so registered file associations are honored.
     thread::spawn(move || {
-        if let Err(error) = Command::new("explorer.exe").arg(&path).spawn() {
-            eprintln!("Cannot open {path}: {error}");
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            let file: Vec<u16> = std::ffi::OsStr::new(&path).encode_wide().chain(Some(0)).collect();
+            let operation: Vec<u16> = "open".encode_utf16().chain(Some(0)).collect();
+            let result = unsafe {
+                windows_sys::Win32::UI::Shell::ShellExecuteW(
+                    std::ptr::null_mut(),
+                    operation.as_ptr(),
+                    file.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+                )
+            };
+            if (result as isize) <= 32 {
+                eprintln!("Windows ShellExecuteW failed to open {path}: {result:?}");
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if let Err(error) = Command::new("xdg-open").arg(&path).spawn() {
+                eprintln!("Cannot open {path}: {error}");
+            }
         }
     });
 }
