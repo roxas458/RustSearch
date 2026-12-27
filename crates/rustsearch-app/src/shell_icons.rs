@@ -39,6 +39,24 @@ impl IconCache {
         self.order.push_back(key.to_owned());
         value
     }
+
+    /// Cache an icon for one concrete filesystem object, not just its extension.
+    pub fn get_path(&mut self, path: &str) -> Option<Pixels> {
+        let cache_key = format!("path:{path}");
+        if let Some(value) = self.entries.get(&cache_key) {
+            let value = value.clone();
+            self.order.retain(|old| old != &cache_key);
+            self.order.push_back(cache_key);
+            return value;
+        }
+        let value = platform::extract_path(path).map(Arc::new);
+        if self.entries.len() >= CACHE_LIMIT {
+            if let Some(old) = self.order.pop_front() { self.entries.remove(&old); }
+        }
+        self.entries.insert(cache_key.clone(), value.clone());
+        self.order.push_back(cache_key);
+        value
+    }
 }
 
 #[cfg(windows)]
@@ -49,7 +67,7 @@ mod platform {
         Graphics::Gdi::{CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
             SelectObject, BITMAPINFO, BI_RGB, DIB_RGB_COLORS},
         UI::{Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_SYSICONINDEX, SHGFI_SMALLICON,
-            SHGFI_USEFILEATTRIBUTES}, WindowsAndMessaging::{DestroyIcon, DrawIconEx, DI_NORMAL, HICON}},
+            SHGFI_USEFILEATTRIBUTES, SHGFI_ICON}, WindowsAndMessaging::{DestroyIcon, DrawIconEx, DI_NORMAL, HICON}},
     };
 
     #[link(name = "comctl32")]
@@ -74,6 +92,20 @@ mod platform {
             if icon.is_null() { return None; }
             let pixels = render(icon);
             DestroyIcon(icon);
+            pixels
+        }
+    }
+
+    pub fn extract_path(path: &str) -> Option<Vec<u8>> {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = std::ffi::OsStr::new(path).encode_wide().chain(Some(0)).collect();
+        unsafe {
+            let mut info: SHFILEINFOW = zeroed();
+            let result = SHGetFileInfoW(wide.as_ptr(), 0, &mut info,
+                size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | SHGFI_SMALLICON);
+            if result == 0 || info.hIcon.is_null() { return None; }
+            let pixels = render(info.hIcon);
+            DestroyIcon(info.hIcon);
             pixels
         }
     }
@@ -132,4 +164,5 @@ mod platform {
 #[cfg(not(windows))]
 mod platform {
     pub fn extract(_: &str) -> Option<Vec<u8>> { None }
+    pub fn extract_path(_: &str) -> Option<Vec<u8>> { None }
 }
