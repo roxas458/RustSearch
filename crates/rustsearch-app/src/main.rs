@@ -1,6 +1,6 @@
 use eframe::egui;
 use rustsearch_ntfs::{
-    discover_volumes, enumerate_mft_page, query_journal, read_journal_page, wait_journal_page,
+    discover_volumes, enumerate_mft_page, query_journal, read_journal_page,
     IndexCheckpoint, IndexStore, IndexedEntry,
 };
 use std::collections::HashMap;
@@ -400,7 +400,8 @@ fn monitor_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
             send(format!("{}: USN journal changed; monitor requires index recovery.", volume.drive));
             return;
         }
-        match wait_journal_page(volume, journal, checkpoint.last_usn, u32::MAX, 1_000, &mut buffer) {
+        if shutdown.load(Ordering::Acquire) || checkpoint.last_usn >= journal.next_usn { return; }
+        match read_journal_page(volume, journal, checkpoint.last_usn, u32::MAX, &mut buffer) {
             Ok((next_usn, records)) if next_usn > checkpoint.last_usn => {
                 checkpoint.last_usn = next_usn;
                 if let Err(error) = index.apply_mixed_page(volume_id, &records.v2, &records.v3, &records.v4, checkpoint) {
@@ -436,16 +437,18 @@ fn run_indexing(index: Arc<IndexStore>, events: mpsc::Sender<UiEvent>, shutdown:
         sync_volume(&index, volume, &events, &shutdown);
     }
     let _ = events.send(UiEvent::Status("Index synchronized. Waiting for native NTFS change notifications…".into()));
-    // Each volume uses a blocking USN Journal read with a bounded timeout.
-    // The timeout lets the worker rotate across mounted volumes without polling
-    // the filesystem or consuming a CPU core while the machine is idle.
+    // Read only available journal records; never wait for future USN events.
+    // A bounded idle interval allows cooperative shutdown and fair volume rotation.
     while !shutdown.load(Ordering::Acquire) {
         for volume in &volumes {
             if shutdown.load(Ordering::Acquire) { break; }
             monitor_volume(&index, volume, &events, &shutdown);
             sync_volume(&index, volume, &events, &shutdown);
         }
-        thread::sleep(Duration::from_millis(100));
+        for _ in 0..10 {
+            if shutdown.load(Ordering::Acquire) { break; }
+            thread::sleep(Duration::from_millis(50));
+        }
     }
 }
 
