@@ -140,7 +140,7 @@ impl IndexStore {
             write.open_table(UNIFIED_CHECKPOINTS).map_err(db_error)?;
         }
         write.commit().map_err(db_error)?;
-        let store = Self { db };
+        let mut store = Self { db };
         let active = {
             let read = store.db.begin_read().map_err(db_error)?;
             let schema = read.open_table(SCHEMA).map_err(db_error)?;
@@ -165,27 +165,29 @@ impl IndexStore {
             }
             write.commit().map_err(db_error)?;
         }
-        store.cleanup_obsolete_secondary_tables()?;
+        if store.cleanup_obsolete_secondary_tables()? {
+            store.db.compact().map_err(db_error)?;
+        }
         Ok(store)
     }
 
     /// Retire only derived legacy indexes after the unified schema is active.
     /// Keep legacy primary rows and checkpoints for recovery.
-    fn cleanup_obsolete_secondary_tables(&self) -> io::Result<()> {
+    fn cleanup_obsolete_secondary_tables(&self) -> io::Result<bool> {
         let write = self.db.begin_write().map_err(db_error)?;
         {
             let mut schema = write.open_table(SCHEMA).map_err(db_error)?;
             if schema.get("active_unified").map_err(db_error)?.is_none() {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "unified schema not active"));
             }
-            if schema.get("legacy_secondary_cleanup").map_err(db_error)?.is_some() { return Ok(()); }
+            if schema.get("legacy_secondary_cleanup").map_err(db_error)?.is_some() { return Ok(false); }
             write.delete_table(NAMES).map_err(db_error)?;
             write.delete_table(NGRAMS).map_err(db_error)?;
             write.delete_table(PATH_COMPONENTS).map_err(db_error)?;
             schema.insert("legacy_secondary_cleanup", 1).map_err(db_error)?;
         }
         write.commit().map_err(db_error)?;
-        Ok(())
+        Ok(true)
     }
 
     /// Prepare a shadow snapshot on first startup. The legacy runtime remains
