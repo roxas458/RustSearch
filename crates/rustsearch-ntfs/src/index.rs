@@ -688,7 +688,8 @@ impl IndexStore {
                 prefix.reverse();
                 let prefix = prefix.join("\\");
                 // Filter on the complete path during traversal, not after applying the limit.
-                let scoped = Self::search_subtree_paths(&read, volume, root, needle, limit, &prefix, cancelled, accept)?;
+                let remaining = limit - results.len();
+                let scoped = Self::search_subtree_paths(&read, volume, root, needle, remaining, &prefix, cancelled, &|entry| accept(entry) && !seen.contains(&(volume, entry.file_reference_number)))?;
                 for (entry, path) in scoped {
                     if seen.insert((volume, entry.file_reference_number)) {
                         results.push((entry, path));
