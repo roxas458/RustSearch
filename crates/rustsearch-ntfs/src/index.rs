@@ -17,6 +17,8 @@ const CHECKPOINTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("checkpo
 pub type FileReferenceNumber = u128;
 const SCHEMA: TableDefinition<&str, u64> = TableDefinition::new("schema_metadata");
 const MIGRATED: TableDefinition<&[u8], &[u8]> = TableDefinition::new("unified_entries_v1");
+const UNIFIED_PARENTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("unified_parents_v1");
+const UNIFIED_TOMBSTONES: TableDefinition<&[u8], i64> = TableDefinition::new("unified_tombstones_v1");
 const MIGRATED_GRAMS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("unified_grams_v1");
 const MIGRATED_NAMES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("unified_names_v1");
 const ENTRIES_128: TableDefinition<&[u8], &[u8]> = TableDefinition::new("entries_128");
@@ -279,6 +281,64 @@ impl IndexStore {
         write.delete_table(MIGRATED).map_err(db_error)?;
         write.delete_table(MIGRATED_NAMES).map_err(db_error)?;
         write.delete_table(MIGRATED_GRAMS).map_err(db_error)?;
+        write.delete_table(UNIFIED_PARENTS).map_err(db_error)?;
+        write.delete_table(UNIFIED_TOMBSTONES).map_err(db_error)?;
+        write.commit().map_err(db_error)?;
+        Ok(())
+    }
+
+    /// Apply named events to the staging index in one transaction.
+    /// The caller must not treat this as advancing the live journal cursor.
+    pub fn apply_unified_records(&self, records: &[UnifiedEntry]) -> io::Result<()> {
+        let write = self.db.begin_write().map_err(db_error)?;
+        {
+            let mut entries = write.open_table(MIGRATED).map_err(db_error)?;
+            let mut names = write.open_table(MIGRATED_NAMES).map_err(db_error)?;
+            let mut grams = write.open_table(MIGRATED_GRAMS).map_err(db_error)?;
+            let mut parents = write.open_table(UNIFIED_PARENTS).map_err(db_error)?;
+            let mut tombstones = write.open_table(UNIFIED_TOMBSTONES).map_err(db_error)?;
+            for entry in records {
+                let key = Self::key128(entry.volume_id, entry.file_reference_number);
+                if tombstones.get(key.as_slice()).map_err(db_error)?.is_some_and(|v| v.value() >= entry.usn) {
+                    continue;
+                }
+                let old = entries.get(key.as_slice()).map_err(db_error)?
+                    .map(|v| UnifiedEntry::decode(entry.volume_id, entry.file_reference_number, v.value())).transpose()?;
+                if old.as_ref().is_some_and(|v| v.usn >= entry.usn) { continue; }
+                if entry.reason & RENAME_OLD_NAME != 0 && entry.reason & (RENAME_NEW_NAME | FILE_DELETE) == 0 { continue; }
+                let posting = |name: &str| {
+                    let mut p = name.to_lowercase().into_bytes();
+                    p.push(0);
+                    p.extend_from_slice(&key);
+                    p
+                };
+                let parent_key = |parent: FileReferenceNumber| {
+                    let mut p = Self::key128(entry.volume_id, parent).to_vec();
+                    p.extend_from_slice(&entry.file_reference_number.to_be_bytes());
+                    p
+                };
+                if let Some(old) = old {
+                    names.remove(posting(&old.name).as_slice()).map_err(db_error)?;
+                    for gram in Self::grams(&old.name) {
+                        grams.remove(posting(&gram).as_slice()).map_err(db_error)?;
+                    }
+                    parents.remove(parent_key(old.parent_file_reference_number).as_slice()).map_err(db_error)?;
+                }
+                if entry.reason & FILE_DELETE != 0 {
+                    entries.remove(key.as_slice()).map_err(db_error)?;
+                    tombstones.insert(key.as_slice(), entry.usn).map_err(db_error)?;
+                } else {
+                    let row = entry.encode()?;
+                    entries.insert(key.as_slice(), row.as_slice()).map_err(db_error)?;
+                    names.insert(posting(&entry.name).as_slice(), &[][..]).map_err(db_error)?;
+                    for gram in Self::grams(&entry.name) {
+                        grams.insert(posting(&gram).as_slice(), &[][..]).map_err(db_error)?;
+                    }
+                    parents.insert(parent_key(entry.parent_file_reference_number).as_slice(), &[][..]).map_err(db_error)?;
+                    tombstones.remove(key.as_slice()).map_err(db_error)?;
+                }
+            }
+        }
         write.commit().map_err(db_error)?;
         Ok(())
     }
