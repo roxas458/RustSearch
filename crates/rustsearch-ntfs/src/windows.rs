@@ -310,6 +310,62 @@ mod win {
         })
     }
 
+    pub(super) fn enumerate_mft_page(
+        volume: &NtfsVolume,
+        checkpoint: EnumerationCheckpoint,
+    ) -> Result<(Vec<super::UsnRecordV2>, EnumerationCheckpoint, bool), NtfsError> {
+        let handle = open_volume(volume)?;
+        let request = MftEnumDataV0 {
+            start_file_reference_number: checkpoint.next_file_reference_number,
+            low_usn: checkpoint.low_usn,
+            high_usn: checkpoint.high_usn,
+        };
+        let mut buffer = vec![0u8; 1024 * 1024];
+        let returned = ioctl(
+            &handle,
+            FSCTL_ENUM_USN_DATA,
+            (&request as *const MftEnumDataV0).cast(),
+            std::mem::size_of::<MftEnumDataV0>() as u32,
+            &mut buffer,
+        )?;
+        if returned == 0 {
+            return Ok((Vec::new(), checkpoint, true));
+        }
+        if returned < 8 {
+            return Err(NtfsError::MalformedBuffer);
+        }
+
+        let next_frn = u64::from_le_bytes(buffer[0..8].try_into().map_err(|_| NtfsError::MalformedBuffer)?);
+        if next_frn <= checkpoint.next_file_reference_number {
+            return Err(NtfsError::MalformedBuffer);
+        }
+
+        let mut records = Vec::new();
+        let mut offset = 8usize;
+        while offset < returned {
+            if returned - offset < 4 { break; }
+            let length = u32::from_le_bytes(
+                buffer[offset..offset + 4].try_into().map_err(|_| NtfsError::MalformedBuffer)?
+            ) as usize;
+            if length < 8 || length > returned - offset { break; }
+            let record = &buffer[offset..offset + length];
+            if record.len() >= USN_RECORD_V2_HEADER_SIZE
+                && u16::from_le_bytes([record[4], record[5]]) == 2
+            {
+                if let Ok(parsed) = super::parse_usn_record_v2(record) {
+                    records.push(parsed);
+                }
+            }
+            offset += length;
+        }
+
+        let next = EnumerationCheckpoint {
+            next_file_reference_number: next_frn,
+            ..checkpoint
+        };
+        Ok((records, next, false))
+    }
+
     pub(super) fn enumerate_mft<F>(
         volume: &NtfsVolume,
         mut checkpoint: EnumerationCheckpoint,
