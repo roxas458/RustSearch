@@ -46,8 +46,8 @@ pub enum JournalState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexedEntry {
     pub volume_id: u64,
-    pub file_reference_number: u64,
-    pub parent_file_reference_number: u64,
+    pub file_reference_number: FileReferenceNumber,
+    pub parent_file_reference_number: FileReferenceNumber,
     pub usn: i64,
     pub reason: u32,
     pub file_attributes: u32,
@@ -220,7 +220,7 @@ impl IndexStore {
         let name_len = u32::try_from(name.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "filename too long"))?;
         let mut bytes = Vec::with_capacity(28 + name.len());
-        bytes.extend_from_slice(&entry.parent_file_reference_number.to_le_bytes());
+        bytes.extend_from_slice(&(entry.parent_file_reference_number as u64).to_le_bytes());
         bytes.extend_from_slice(&entry.usn.to_le_bytes());
         bytes.extend_from_slice(&entry.reason.to_le_bytes());
         bytes.extend_from_slice(&entry.file_attributes.to_le_bytes());
@@ -243,8 +243,8 @@ impl IndexStore {
         }
         let name = String::from_utf8(bytes[28..].to_vec())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 filename"))?;
-        Ok(IndexedEntry { volume_id, file_reference_number: frn,
-            parent_file_reference_number, usn, reason, file_attributes, path: name.clone(), name })
+        Ok(IndexedEntry { volume_id, file_reference_number: u128::from(frn),
+            parent_file_reference_number: u128::from(parent_file_reference_number), usn, reason, file_attributes, path: name.clone(), name })
     }
 
 
@@ -697,8 +697,8 @@ impl IndexStore {
         self.search_unified(query, limit)?.into_iter().map(|(entry, path)| {
             Ok(IndexedEntry {
                 volume_id: entry.volume_id,
-                file_reference_number: u64::try_from(entry.file_reference_number).map_err(db_error)?,
-                parent_file_reference_number: u64::try_from(entry.parent_file_reference_number).map_err(db_error)?,
+                file_reference_number: entry.file_reference_number,
+                parent_file_reference_number: entry.parent_file_reference_number,
                 usn: entry.usn, reason: entry.reason, file_attributes: entry.file_attributes,
                 name: entry.name, path,
             })
@@ -733,11 +733,11 @@ impl IndexStore {
             let parent_key = Self::key(volume_id, current);
             let Some(parent_value) = entries.get(parent_key.as_slice()).map_err(db_error)? else { break; };
             let parent = Self::decode(volume_id, current, parent_value.value())?;
-            if !parent.name.is_empty() && parent.parent_file_reference_number != current {
+            if !parent.name.is_empty() && parent.parent_file_reference_number != u128::from(current) {
                 parts.push(parent.name);
             }
-            if parent.parent_file_reference_number == current { break; }
-            current = parent.parent_file_reference_number;
+            if parent.parent_file_reference_number == u128::from(current) { break; }
+            current = u64::try_from(parent.parent_file_reference_number).map_err(db_error)?;
         }
         parts.reverse();
         entry.path = parts.join("\\");
