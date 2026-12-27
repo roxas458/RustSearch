@@ -203,53 +203,11 @@ impl IndexStore {
         Ok(())
     }
 
-    fn key(volume_id: u64, frn: u64) -> [u8; 16] {
-        let mut key = [0u8; 16];
-        key[..8].copy_from_slice(&volume_id.to_be_bytes());
-        key[8..].copy_from_slice(&frn.to_be_bytes());
-        key
-    }
-
     fn grams(name: &str) -> Vec<String> {
         let chars: Vec<char> = name.to_lowercase().chars().collect();
         if chars.len() < 3 { return Vec::new(); }
         chars.windows(3).map(|w| w.iter().collect())
             .collect::<std::collections::BTreeSet<_>>().into_iter().collect()
-    }
-
-    fn component_key(component: &str, volume_id: u64, frn: u64) -> Vec<u8> {
-        let mut key = component.to_lowercase().into_bytes();
-        key.push(0);
-        key.extend_from_slice(&Self::key(volume_id, frn));
-        key
-    }
-
-    fn gram_key(gram: &str, volume_id: u64, frn: u64) -> Vec<u8> {
-        let mut key = gram.as_bytes().to_vec();
-        key.push(0);
-        key.extend_from_slice(&Self::key(volume_id, frn));
-        key
-    }
-
-    fn name_key(name: &str, volume_id: u64, frn: u64) -> Vec<u8> {
-        let mut key = name.to_lowercase().into_bytes();
-        key.push(0);
-        key.extend_from_slice(&Self::key(volume_id, frn));
-        key
-    }
-
-    fn encode(entry: &IndexedEntry) -> io::Result<Vec<u8>> {
-        let name = entry.name.as_bytes();
-        let name_len = u32::try_from(name.len())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "filename too long"))?;
-        let mut bytes = Vec::with_capacity(28 + name.len());
-        bytes.extend_from_slice(&(entry.parent_file_reference_number as u64).to_le_bytes());
-        bytes.extend_from_slice(&entry.usn.to_le_bytes());
-        bytes.extend_from_slice(&entry.reason.to_le_bytes());
-        bytes.extend_from_slice(&entry.file_attributes.to_le_bytes());
-        bytes.extend_from_slice(&name_len.to_le_bytes());
-        bytes.extend_from_slice(name);
-        Ok(bytes)
     }
 
     fn decode(volume_id: u64, frn: u64, bytes: &[u8]) -> io::Result<IndexedEntry> {
@@ -985,44 +943,6 @@ impl IndexStore {
         }).collect()
     }
 
-    fn entry_from_gram_key(
-        entries: &redb::ReadOnlyTable<&[u8], &[u8]>,
-        key: &[u8],
-    ) -> io::Result<Option<IndexedEntry>> {
-        Self::entry_from_name_key(entries, key)
-    }
-
-    fn entry_from_name_key(
-        entries: &redb::ReadOnlyTable<&[u8], &[u8]>,
-        key: &[u8],
-    ) -> io::Result<Option<IndexedEntry>> {
-        if key.len() < 17 { return Ok(None); }
-        let split = key.len() - 16;
-        let volume_id = u64::from_be_bytes(key[split..split + 8].try_into().unwrap());
-        let frn = u64::from_be_bytes(key[split + 8..].try_into().unwrap());
-        let entry_key = Self::key(volume_id, frn);
-        let Some(value) = entries.get(entry_key.as_slice()).map_err(db_error)? else {
-            return Ok(None);
-        };
-        let mut entry = Self::decode(volume_id, frn, value.value())?;
-        let mut current = frn;
-        let mut visited = std::collections::HashSet::new();
-        let mut parts = Vec::new();
-        for _ in 0..128 {
-            if !visited.insert(current) { break; }
-            let parent_key = Self::key(volume_id, current);
-            let Some(parent_value) = entries.get(parent_key.as_slice()).map_err(db_error)? else { break; };
-            let parent = Self::decode(volume_id, current, parent_value.value())?;
-            if !parent.name.is_empty() && parent.parent_file_reference_number != u128::from(current) {
-                parts.push(parent.name);
-            }
-            if parent.parent_file_reference_number == u128::from(current) { break; }
-            current = u64::try_from(parent.parent_file_reference_number).map_err(db_error)?;
-        }
-        parts.reverse();
-        entry.path = parts.join("\\");
-        Ok(Some(entry))
-    }
 
 }
 
