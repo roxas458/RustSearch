@@ -107,11 +107,13 @@ impl eframe::App for RustSearchApp {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     egui::Grid::new("search_results").striped(true).show(ui, |ui| {
                         ui.strong("Name");
+                        ui.strong("Path");
                         ui.strong("Volume");
                         ui.strong("File reference");
                         ui.end_row();
                         for entry in &self.results {
                             ui.label(&entry.name);
+                            ui.label(&entry.path);
                             ui.label(format!("{:08X}", entry.volume_id));
                             ui.label(format!("{:X}", entry.file_reference_number));
                             ui.end_row();
