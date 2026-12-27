@@ -112,7 +112,8 @@ impl eframe::App for RustSearchApp {
                     .font(egui::TextStyle::Heading),
             );
             if response.changed() {
-                self.pending_search = Some(Instant::now() + Duration::from_millis(140));
+                self.pending_search = Some(Instant::now() + Duration::from_millis(90));
+                ctx.request_repaint_after(Duration::from_millis(90));
             }
             if self.pending_search.is_some_and(|deadline| Instant::now() >= deadline) {
                 if self.query != self.last_submitted_query {
@@ -136,7 +137,7 @@ impl eframe::App for RustSearchApp {
 
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(&self.status).small().weak());
+                ui.label(egui::RichText::new(&self.status).size(14.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(egui::RichText::new(match (self.language, self.results.len()) { (Language::Russian, 500) => "500 результатов (достигнут лимит)".to_owned(), (Language::English, 500) => "500 results (limit reached)".to_owned(), (Language::Russian, n) => format!("Результатов: {n}"), (Language::English, n) => format!("Results: {n}") }).small().weak());
                 });
@@ -157,7 +158,10 @@ impl eframe::App for RustSearchApp {
                 });
             } else {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    egui::Grid::new("search_results").striped(true).show(ui, |ui| {
+                    let width = ui.available_width();
+                    let name_width = (width * 0.27).max(130.0);
+                    let path_width = (width - name_width - 155.0).max(150.0);
+                    egui::Grid::new("search_results").striped(true).spacing([12.0, 7.0]).show(ui, |ui| {
                         ui.strong(match self.language { Language::English => "Name", Language::Russian => "Имя" });
                         ui.strong(match self.language { Language::English => "Path", Language::Russian => "Путь" });
                         ui.strong(match self.language { Language::English => "Volume", Language::Russian => "Том" });
@@ -166,14 +170,11 @@ impl eframe::App for RustSearchApp {
                         for entry in &self.results {
                             let root = self.volume_roots.get(&entry.volume_id).cloned().unwrap_or_default();
                             let full_path = format!("{}\\{}", root.trim_end_matches('\\'), entry.path);
-                            let name_response = ui.label(&entry.name).on_hover_text(format!("{}\nFRN: {:X}", full_path, entry.file_reference_number));
+                            let name_response = ui.add_sized([name_width, 26.0], egui::Label::new(egui::RichText::new(&entry.name).size(15.0)).truncate().sense(egui::Sense::click())).on_hover_text(format!("{}\nFRN: {:X}", full_path, entry.file_reference_number));
+                            if name_response.double_clicked() && !root.is_empty() { open_path_async(full_path.clone()); }
                             name_response.context_menu(|ui| {
                                 if ui.button(match self.language { Language::English => "Open", Language::Russian => "Открыть" }).clicked() {
-                                    if entry.file_attributes & 0x10 != 0 {
-                                        let _ = Command::new("explorer.exe").arg(&full_path).spawn();
-                                    } else {
-                                        let _ = Command::new("explorer.exe").arg(format!("/select,{}", full_path)).spawn();
-                                    }
+                                    if !root.is_empty() { open_path_async(full_path.clone()); }
                                     ui.close_menu();
                                 }
                                 if ui.button(match self.language { Language::English => "Open containing folder", Language::Russian => "Открыть папку" }).clicked() {
@@ -193,14 +194,10 @@ impl eframe::App for RustSearchApp {
                                     ui.close_menu();
                                 }
                             });
-                            ui.add(egui::Label::new(&entry.path).truncate()).on_hover_text(&full_path);
+                            ui.add_sized([path_width, 26.0], egui::Label::new(egui::RichText::new(&full_path).size(14.0)).truncate()).on_hover_text(&full_path);
                             ui.label(if root.is_empty() { format!("{:08X}", entry.volume_id) } else { root.clone() });
                             if ui.small_button(match self.language { Language::English => "Open", Language::Russian => "Открыть" }).clicked() && !root.is_empty() {
-                                if entry.file_attributes & 0x10 != 0 {
-                                    let _ = Command::new("explorer.exe").arg(&full_path).spawn();
-                                } else {
-                                    let _ = Command::new("explorer.exe").arg(format!("/select,{}", full_path)).spawn();
-                                }
+                                open_path_async(full_path.clone());
                             }
                             ui.end_row();
                         }
@@ -226,6 +223,16 @@ impl eframe::App for RustSearchApp {
         }
         ctx.request_repaint_after(Duration::from_millis(250));
     }
+}
+
+fn open_path_async(path: String) {
+    // Keep shell startup off the GUI thread. Explorer opens the associated
+    // file or directory rather than selecting the file in its parent folder.
+    thread::spawn(move || {
+        if let Err(error) = Command::new("explorer.exe").arg(&path).spawn() {
+            eprintln!("Cannot open {path}: {error}");
+        }
+    });
 }
 
 fn volume_key(volume: &rustsearch_ntfs::NtfsVolume) -> u64 {
