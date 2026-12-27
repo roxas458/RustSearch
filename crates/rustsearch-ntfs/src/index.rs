@@ -355,7 +355,7 @@ impl IndexStore {
     /// Apply named events to the staging index in one transaction.
     /// The caller must not treat this as advancing the live journal cursor.
     pub fn apply_unified_records(&self, records: &[UnifiedEntry]) -> io::Result<()> {
-        self.apply_unified_batch(records, None)
+        self.apply_unified_batch(records, None, None)
     }
 
     pub fn apply_unified_v2_page(&self, volume_id: u64, records: &[UsnRecordV2], checkpoint: IndexCheckpoint) -> io::Result<()> {
@@ -372,10 +372,10 @@ impl IndexStore {
         if records.iter().any(|r| r.volume_id != volume_id) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "mixed-volume journal page"));
         }
-        self.apply_unified_batch(records, Some((volume_id, checkpoint)))
+        self.apply_unified_batch(records, Some((volume_id, checkpoint)), None)
     }
 
-    fn apply_unified_batch(&self, records: &[UnifiedEntry], checkpoint: Option<(u64, IndexCheckpoint)>) -> io::Result<()> {
+    fn apply_unified_batch(&self, records: &[UnifiedEntry], checkpoint: Option<(u64, IndexCheckpoint)>, extent_records: Option<(u64, &[UsnRecordV4])>) -> io::Result<()> {
         let write = self.db.begin_write().map_err(db_error)?;
         {
             let mut entries = write.open_table(MIGRATED).map_err(db_error)?;
@@ -424,6 +424,51 @@ impl IndexStore {
                     tombstones.remove(key.as_slice()).map_err(db_error)?;
                 }
             }
+        }
+        if let Some((volume_id, records)) = extent_records {
+        {
+            let mut extents = write.open_table(EXTENTS_128).map_err(db_error)?;
+            for record in records {
+                let key = Self::key128(volume_id, record.file_reference_number);
+                if let Some(old) = extents.get(key.as_slice()).map_err(db_error)? {
+                    let old_bytes = old.value();
+                    if old_bytes.len() < 24 {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated V4 extent row"));
+                    }
+                    let old_usn = i64::from_le_bytes(old_bytes[16..24].try_into().unwrap());
+                    if record.usn < old_usn { continue; }
+                    if record.usn == old_usn && old_bytes.len() >= 40 {
+                        let remaining = u32::from_le_bytes(old_bytes[32..36].try_into().unwrap());
+                        if u32::from(record.remaining_extents) >= remaining { continue; }
+                    }
+                }
+                let mut value = Vec::with_capacity(40 + record.extents.len() * 16);
+                value.extend_from_slice(&record.parent_file_reference_number.to_le_bytes());
+                value.extend_from_slice(&record.usn.to_le_bytes());
+                value.extend_from_slice(&record.reason.to_le_bytes());
+                value.extend_from_slice(&record.source_info.to_le_bytes());
+                value.extend_from_slice(&record.remaining_extents.to_le_bytes());
+                value.extend_from_slice(&(record.extents.len() as u32).to_le_bytes());
+                for extent in &record.extents {
+                    value.extend_from_slice(&extent.offset.to_le_bytes());
+                    value.extend_from_slice(&extent.length.to_le_bytes());
+                }
+                let previous = extents.get(key.as_slice()).map_err(db_error)?.map(|v| v.value().to_vec());
+                if let Some(old) = previous {
+                    if old.len() >= 40 && i64::from_le_bytes(old[16..24].try_into().unwrap()) == record.usn {
+                        let old_count = u32::from_le_bytes(old[36..40].try_into().unwrap());
+                        if old.len().checked_sub(40) != (old_count as usize).checked_mul(16) {
+                            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid stored extents"));
+                        }
+                        let count = old_count.checked_add(record.extents.len() as u32)
+                            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "extent count overflow"))?;
+                        value[36..40].copy_from_slice(&count.to_le_bytes());
+                        value.splice(40..40, old[40..].iter().copied());
+                    }
+                }
+                extents.insert(key.as_slice(), value.as_slice()).map_err(db_error)?;
+            }
+        }
         }
         if let Some((volume_id, checkpoint)) = checkpoint {
             let mut cursors = write.open_table(UNIFIED_CHECKPOINTS).map_err(db_error)?;
@@ -574,52 +619,13 @@ impl IndexStore {
     /// Persist V4 extent-change records separately: V4 carries no filename and
     /// must not be interpreted as a create/rename event.
     pub fn apply_v4_extents(&self, volume_id: u64, records: &[UsnRecordV4]) -> io::Result<()> {
-        let write = self.db.begin_write().map_err(db_error)?;
-        {
-            let mut extents = write.open_table(EXTENTS_128).map_err(db_error)?;
-            for record in records {
-                let key = Self::key128(volume_id, record.file_reference_number);
-                if let Some(old) = extents.get(key.as_slice()).map_err(db_error)? {
-                    let old_bytes = old.value();
-                    if old_bytes.len() < 24 {
-                        return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated V4 extent row"));
-                    }
-                    let old_usn = i64::from_le_bytes(old_bytes[16..24].try_into().unwrap());
-                    if record.usn < old_usn { continue; }
-                    if record.usn == old_usn && old_bytes.len() >= 40 {
-                        let remaining = u32::from_le_bytes(old_bytes[32..36].try_into().unwrap());
-                        if u32::from(record.remaining_extents) >= remaining { continue; }
-                    }
-                }
-                let mut value = Vec::with_capacity(40 + record.extents.len() * 16);
-                value.extend_from_slice(&record.parent_file_reference_number.to_le_bytes());
-                value.extend_from_slice(&record.usn.to_le_bytes());
-                value.extend_from_slice(&record.reason.to_le_bytes());
-                value.extend_from_slice(&record.source_info.to_le_bytes());
-                value.extend_from_slice(&record.remaining_extents.to_le_bytes());
-                value.extend_from_slice(&(record.extents.len() as u32).to_le_bytes());
-                for extent in &record.extents {
-                    value.extend_from_slice(&extent.offset.to_le_bytes());
-                    value.extend_from_slice(&extent.length.to_le_bytes());
-                }
-                let previous = extents.get(key.as_slice()).map_err(db_error)?.map(|v| v.value().to_vec());
-                if let Some(old) = previous {
-                    if old.len() >= 40 && i64::from_le_bytes(old[16..24].try_into().unwrap()) == record.usn {
-                        let old_count = u32::from_le_bytes(old[36..40].try_into().unwrap());
-                        if old.len().checked_sub(40) != (old_count as usize).checked_mul(16) {
-                            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid stored extents"));
-                        }
-                        let count = old_count.checked_add(record.extents.len() as u32)
-                            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "extent count overflow"))?;
-                        value[36..40].copy_from_slice(&count.to_le_bytes());
-                        value.splice(40..40, old[40..].iter().copied());
-                    }
-                }
-                extents.insert(key.as_slice(), value.as_slice()).map_err(db_error)?;
-            }
-        }
-        write.commit().map_err(db_error)?;
-        Ok(())
+        self.apply_unified_batch(&[], None, Some((volume_id, records)))
+    }
+
+    pub fn apply_mixed_page(&self, volume_id: u64, v2: &[UsnRecordV2], v3: &[UsnRecordV3], v4: &[UsnRecordV4], checkpoint: IndexCheckpoint) -> io::Result<()> {
+        let mut records: Vec<_> = v2.iter().map(|r| UnifiedEntry::from_v2(volume_id, r)).chain(v3.iter().map(|r| UnifiedEntry::from_v3(volume_id, r))).collect();
+        records.sort_by_key(|r| r.usn);
+        self.apply_unified_batch(&records, Some((volume_id, checkpoint)), Some((volume_id, v4)))
     }
 
     /// Atomically apply changes and persist the cursor. FRNs are volume-scoped.
