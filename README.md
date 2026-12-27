@@ -12,8 +12,8 @@ RustSearch is an open-source Rust desktop application aiming for instant filenam
 - Paged `FSCTL_ENUM_USN_DATA` MFT enumeration.
 - `FSCTL_QUERY_USN_JOURNAL` and `FSCTL_READ_USN_JOURNAL` access.
 - Bounds-checked USN_RECORD_V2 parsing and Unicode filename support.
-- Standalone bounds-checked USN_RECORD_V3 parser with 128-bit file identifiers.
-- Standalone USN_RECORD_V4 extent parser (V4 has no filename field).
+- Bounds-checked USN_RECORD_V3 parser with 128-bit file identifiers and a separate lossless 128-bit on-disk record table API.
+- USN_RECORD_V4 extent parser and separate extent storage API (V4 has no filename field); stale USNs are ignored.
 - Transactional redb storage: primary file-reference table, filename-prefix B-tree, trigram postings, path-component postings, and per-volume checkpoints.
 - Lazy path reconstruction from parent file references; full paths are not duplicated for every row.
 - Atomic application of each USN page together with its cursor.
@@ -30,7 +30,7 @@ RustSearch is an open-source Rust desktop application aiming for instant filenam
 
 ## Current limitations
 
-- V3/V4 parsing primitives exist, but the live index and MFT/USN pipeline still consume V2 records only. V3 128-bit FRNs require an index-key migration before they can be stored safely; V4 extent records contain no filename and need a separate change-correlation path.
+- V3 records can be stored losslessly through a separate 128-bit table API, but the live MFT/USN reader and GUI search pipeline still consume V2 records only. The existing V2 index has not yet been migrated to the 128-bit schema. V4 extents are stored separately and are not yet correlated with file metadata or exposed in search.
 - File-content search is not implemented. Filename prefix and substring queries are supported.
 - Path postings currently index each entry name as a component, not a fully materialized ancestor-to-descendant inverted map. Queries are narrowed by their final component and then verified against lazily reconstructed paths; broad directory queries may not yet return every descendant.
 - Non-drive-letter NTFS mount points and removable/non-fixed volumes are not enumerated.
@@ -38,7 +38,7 @@ RustSearch is an open-source Rust desktop application aiming for instant filenam
 - Access to raw NTFS volume metadata may require running with suitable Windows permissions.
 - Live synchronization uses blocking `FSCTL_READ_USN_JOURNAL` requests with a one-second timeout and `bytes_to_wait_for`, rotating across mounted volumes without fixed-interval filesystem polling.
 - Parent-directory rename correctness relies on lazy FRN path reconstruction; descendant path postings are not yet fully denormalized.
-- Redb writes are atomic per USN page. Transaction-size tuning, million-entry benchmarks, and RAM profiling have not yet been performed.
+- V3 and V4 writes are atomic per submitted batch, but the live V2 pipeline still writes per USN page. Transaction-size tuning, million-entry benchmarks, and RAM profiling have not yet been performed.
 - No performance claims are made until manual Windows measurements are completed.
 
 ## Architecture
