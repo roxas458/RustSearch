@@ -132,7 +132,11 @@ impl eframe::App for RustSearchApp {
                                     ui.close();
                                 }
                                 if ui.button("Open containing folder").clicked() {
-                                    let _ = Command::new("explorer.exe").arg("/select,").arg(&full_path).spawn();
+                                    let folder = std::path::Path::new(&full_path)
+                                        .parent()
+                                        .map(std::path::Path::to_path_buf)
+                                        .unwrap_or_else(|| std::path::PathBuf::from(&root));
+                                    let _ = Command::new("explorer.exe").arg(folder).spawn();
                                     ui.close();
                                 }
                                 if ui.button("Copy full path").clicked() {
