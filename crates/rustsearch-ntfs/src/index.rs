@@ -13,7 +13,9 @@ const ENTRIES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("entries");
 const NAMES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("names");
 const NGRAMS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("ngrams");
 const PATH_COMPONENTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("path_components");
-const CHECKPOINTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("checkpoints");\nconst ENTRIES_128: TableDefinition<&[u8], &[u8]> = TableDefinition::new("entries_128");\nconst EXTENTS_128: TableDefinition<&[u8], &[u8]> = TableDefinition::new("extents_128");
+const CHECKPOINTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("checkpoints");
+const ENTRIES_128: TableDefinition<&[u8], &[u8]> = TableDefinition::new("entries_128");
+const EXTENTS_128: TableDefinition<&[u8], &[u8]> = TableDefinition::new("extents_128");
 const FILE_DELETE: u32 = 0x0000_0200;
 const RENAME_OLD_NAME: u32 = 0x0000_1000;
 const RENAME_NEW_NAME: u32 = 0x0000_2000;
@@ -49,7 +51,19 @@ pub struct IndexStore { db: Database }
 
 impl IndexStore {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
-        Ok(Self { db: Database::create(path).map_err(db_error)? })
+        let db = Database::create(path).map_err(db_error)?;
+        let write = db.begin_write().map_err(db_error)?;
+        {
+            write.open_table(ENTRIES).map_err(db_error)?;
+            write.open_table(NAMES).map_err(db_error)?;
+            write.open_table(NGRAMS).map_err(db_error)?;
+            write.open_table(PATH_COMPONENTS).map_err(db_error)?;
+            write.open_table(CHECKPOINTS).map_err(db_error)?;
+            write.open_table(ENTRIES_128).map_err(db_error)?;
+            write.open_table(EXTENTS_128).map_err(db_error)?;
+        }
+        write.commit().map_err(db_error)?;
+        Ok(Self { db })
     }
 
     fn key(volume_id: u64, frn: u64) -> [u8; 16] {
@@ -236,7 +250,7 @@ impl IndexStore {
                     volume_id, file_reference_number: record.file_reference_number,
                     parent_file_reference_number: record.parent_file_reference_number,
                     usn: record.usn, reason: record.reason,
-                    file_attributes: record.file_attributes, name: record.file_name.clone(),
+                    file_attributes: record.file_attributes, name: record.file_name.clone(), path: String::new(),
                 };
                 let encoded = Self::encode(&entry)?;
                 let name_key = Self::name_key(&entry.name, volume_id, entry.file_reference_number);
@@ -362,8 +376,7 @@ impl IndexStore {
         let entries = read.open_table(ENTRIES).map_err(db_error)?;
         let mut results = Vec::with_capacity(limit.min(256));
 
-        let mut lower = query.as_bytes().to_vec();
-        lower.push(0);
+        let lower = query.as_bytes().to_vec();
         let mut upper = query.as_bytes().to_vec();
         upper.push(0xff);
 
@@ -390,17 +403,15 @@ impl IndexStore {
                 }
             }
         } else {
-            // Narrow candidates by the final path component, then verify the
-            // complete ordered path using lazily reconstructed parent chains.
-            let component = query.rsplit('\\').next().unwrap_or(&query);
-            let mut component_lower = component.as_bytes().to_vec();
-            component_lower.push(0);
-            let mut component_upper = component_lower.clone();
-            component_upper.push(0xff);
-            for item in path_components.range(component_lower.as_slice()..component_upper.as_slice()).map_err(db_error)? {
-                let (component_key, _) = item.map_err(db_error)?;
-                if let Some(entry) = Self::entry_from_name_key(&entries, component_key.value())? {
-                    let matched = if mode == "contains" { entry.name.to_lowercase().contains(&query) } else { entry.path.to_lowercase().contains(&query) };
+            // Preserve complete substring semantics, including descendants.
+            for item in names.iter().map_err(db_error)? {
+                let (key, _) = item.map_err(db_error)?;
+                if let Some(entry) = Self::entry_from_name_key(&entries, key.value())? {
+                    let matched = if mode == "contains" {
+                        entry.name.to_lowercase().contains(&query)
+                    } else {
+                        entry.path.to_lowercase().contains(&query)
+                    };
                     if matched {
                         results.push(entry);
                         if results.len() >= limit { break; }
@@ -415,15 +426,7 @@ impl IndexStore {
         entries: &redb::ReadOnlyTable<&[u8], &[u8]>,
         key: &[u8],
     ) -> io::Result<Option<IndexedEntry>> {
-        if key.len() < 17 { return Ok(None); }
-        let split = key.len() - 16;
-        let volume_id = u64::from_be_bytes(key[split..split + 8].try_into().unwrap());
-        let frn = u64::from_be_bytes(key[split + 8..].try_into().unwrap());
-        let entry_key = Self::key(volume_id, frn);
-        let Some(value) = entries.get(entry_key.as_slice()).map_err(db_error)? else { return Ok(None); };
-        let mut entry = Self::decode(volume_id, frn, value.value())?;
-        entry.path = entry.name.clone();
-        Ok(Some(entry))
+        Self::entry_from_name_key(entries, key)
     }
 
     fn entry_from_name_key(
