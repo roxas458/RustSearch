@@ -11,7 +11,7 @@ RustSearch is an open-source Rust desktop application aiming for instant filenam
 - Native discovery of fixed NTFS drive-letter volumes, including volume serial numbers.
 - Paged `FSCTL_ENUM_USN_DATA` MFT enumeration.
 - `FSCTL_QUERY_USN_JOURNAL` and `FSCTL_READ_USN_JOURNAL` access.
-- Bounds-checked USN_RECORD_V2 parsing and Unicode filename support.
+- Bounds-checked USN_RECORD_V2 parsing and Unicode filename support.\n- Standalone bounds-checked USN_RECORD_V3 parser with 128-bit file identifiers.\n- Standalone USN_RECORD_V4 extent parser (V4 has no filename field).
 - Transactional redb storage: primary file-reference table, filename-prefix B-tree, trigram postings, path-component postings, and per-volume checkpoints.
 - Lazy path reconstruction from parent file references; full paths are not duplicated for every row.
 - Atomic application of each USN page together with its cursor.
@@ -27,14 +27,14 @@ RustSearch is an open-source Rust desktop application aiming for instant filenam
 
 ## Current limitations
 
-- USN_RECORD_V3/V4 are not implemented yet; unsupported record versions are skipped.
+- V3/V4 parsing primitives exist, but the live index and MFT/USN pipeline still consume V2 records only. V3 128-bit FRNs require an index-key migration before they can be stored safely; V4 extent records contain no filename and need a separate change-correlation path.
 - File-content search is not implemented. Filename prefix and substring queries are supported.
 - Path postings currently index each entry name as a component, not a fully materialized ancestor-to-descendant inverted map. Queries are narrowed by their final component and then verified against lazily reconstructed paths; broad directory queries may not yet return every descendant.
 - Non-drive-letter NTFS mount points and removable/non-fixed volumes are not enumerated.
 - Journal rollover triggers a rebuild on the next synchronization pass; a full recovery UX is still needed.
 - Access to raw NTFS volume metadata may require running with suitable Windows permissions.
 - Live synchronization uses blocking `FSCTL_READ_USN_JOURNAL` requests with a one-second timeout and `bytes_to_wait_for`, rotating across mounted volumes without fixed-interval filesystem polling.
-- Parent-directory rename correctness relies on lazy FRN path reconstruction; descendant path postings are not yet fully denormalized.
+- Parent-directory rename correctness relies on lazy FRN path reconstruction; descendant path postings are not yet fully denormalized.\n- Redb writes are atomic per USN page. Transaction-size tuning, million-entry benchmarks, and RAM profiling have not yet been performed.
 - No performance claims are made until manual Windows measurements are completed.
 
 ## Architecture
