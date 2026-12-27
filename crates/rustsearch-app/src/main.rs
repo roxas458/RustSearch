@@ -13,7 +13,7 @@ enum WorkerCommand {
 }
 
 enum UiEvent {
-    SearchResults(Vec<IndexedEntry>),
+    SearchResults(String, Vec<IndexedEntry>),
     Status(String),
 }
 
@@ -45,7 +45,8 @@ impl eframe::App for RustSearchApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(event) = self.event_rx.try_recv() {
             match event {
-                UiEvent::SearchResults(results) => self.results = results,
+                UiEvent::SearchResults(query, results) if query == self.query => self.results = results,
+                UiEvent::SearchResults(_, _) => {},
                 UiEvent::Status(status) => self.status = status,
             }
         }
@@ -268,6 +269,8 @@ fn run_indexing(index: Arc<IndexStore>, events: mpsc::Sender<UiEvent>) {
 }
 
 fn main() -> eframe::Result<()> {
+    // Keep parallel page parsing bounded so indexing does not monopolize CPUs.
+    let _ = rayon::ThreadPoolBuilder::new().num_threads(2).build_global();
     let path = database_path();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).ok();
@@ -291,7 +294,7 @@ fn main() -> eframe::Result<()> {
                 WorkerCommand::Search(query) => {
                     let result = search_index.search(&query, 500);
                     match result {
-                        Ok(results) => { let _ = search_events.send(UiEvent::SearchResults(results)); }
+                        Ok(results) => { let _ = search_events.send(UiEvent::SearchResults(query, results)); }
                         Err(error) => { let _ = search_events.send(UiEvent::Status(format!("Search failed: {error}"))); }
                     }
                 }
