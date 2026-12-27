@@ -380,7 +380,13 @@ impl eframe::App for RustSearchApp {
                                     ui.close_menu();
                                 }
                             });
-                            ui.add_sized([path_width, 26.0], egui::Label::new(egui::RichText::new(&full_path).size(14.0)).truncate()).on_hover_text(&full_path);
+                            let path_response = ui.add_sized([path_width, 26.0], egui::Label::new(egui::RichText::new(&full_path).size(14.0)).truncate()).on_hover_text(&full_path);
+                            path_response.context_menu(|ui| {
+                                if ui.button(match self.language { Language::English => "Copy full path", Language::Russian => "Копировать полный путь" }).clicked() {
+                                    ui.ctx().copy_text(full_path.clone());
+                                    ui.close_menu();
+                                }
+                            });
                             ui.add_sized([volume_width, 26.0], egui::Label::new(if root.is_empty() { format!("{:08X}", entry.volume_id) } else { root.clone() }).truncate());
                             let directory = entry.file_attributes & 0x10 != 0;
                             let kind = if directory {
@@ -503,7 +509,7 @@ fn highlighted_name(name: &str, query: &str, selected: bool, color: egui::Color3
 }
 
 fn load_settings() -> (bool, [f32; 6], u8, bool) {
-    let mut settings = (true, [240.0, 390.0, 70.0, 95.0, 95.0, 150.0], 0, false);
+    let mut settings = (true, [230.0, 520.0, 75.0, 110.0, 110.0, 170.0], 0, false);
     if let Ok(value) = std::fs::read_to_string(database_path().with_file_name("ui-settings.txt")) {
         let mut fields = value.split_whitespace();
         if let Some(theme) = fields.next() { settings.0 = theme != "light"; }
@@ -984,9 +990,7 @@ fn run_app() -> eframe::Result<()> {
                 let path = format!("{}\\{}", root.trim_end_matches('\\'), entry.path.trim_start_matches('\\'));
                 if icons.len() < shell_icons::CACHE_LIMIT && !icons.contains_key(&path) {
                     let kind = file_kind_key(entry);
-                    let pixels = if kind == "exe" || kind == "ico" {
-                        icon_cache.get_path(&path).or_else(|| icon_cache.get(&kind))
-                    } else { icon_cache.get(&kind) };
+                    let pixels = icon_cache.get_path(&path).or_else(|| icon_cache.get(&kind));
                     if let Some(pixels) = pixels { icons.insert(path.clone(), pixels); }
                 }
                 if let Some((usn, loaded, cached)) = metadata_cache.get(&key) {
@@ -994,7 +998,12 @@ fn run_app() -> eframe::Result<()> {
                         details.insert(key, cached.clone()); continue;
                     }
                 }
-                let detail = match std::fs::symlink_metadata(path) {
+                let metadata_path = std::path::PathBuf::from(&path);
+                let fallback_path = std::path::Path::new(root).join(&entry.name);
+                let metadata = std::fs::metadata(&metadata_path)
+                    .or_else(|_| std::fs::symlink_metadata(&metadata_path))
+                    .or_else(|_| std::fs::metadata(&fallback_path));
+                let detail = match metadata {
                     Ok(meta) => FileDetails {
                         size: meta.is_file().then(|| meta.len()),
                         modified: meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|t| t.as_secs()),
