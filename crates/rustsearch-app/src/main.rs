@@ -24,7 +24,7 @@ struct RustSearchApp {
     query: String,
     results: Vec<IndexedEntry>,
     status: String,
-    command_tx: mpsc::Sender<WorkerCommand>,
+    command_tx: mpsc::SyncSender<WorkerCommand>,
     event_rx: mpsc::Receiver<UiEvent>,
     pending_search: Option<Instant>,
     last_submitted_query: String,
@@ -32,7 +32,7 @@ struct RustSearchApp {
 }
 
 impl RustSearchApp {
-    fn new(command_tx: mpsc::Sender<WorkerCommand>, event_rx: mpsc::Receiver<UiEvent>) -> Self {
+    fn new(command_tx: mpsc::SyncSender<WorkerCommand>, event_rx: mpsc::Receiver<UiEvent>) -> Self {
         Self {
             query: String::new(),
             results: Vec::new(),
@@ -82,7 +82,7 @@ impl eframe::App for RustSearchApp {
             }
             if self.pending_search.is_some_and(|deadline| Instant::now() >= deadline) {
                 if self.query != self.last_submitted_query {
-                    let _ = self.command_tx.send(WorkerCommand::Search(self.query.clone()));
+                    let _ = self.command_tx.try_send(WorkerCommand::Search(self.query.clone()));
                     self.last_submitted_query = self.query.clone();
                 }
                 self.pending_search = None;
@@ -354,7 +354,7 @@ fn main() -> eframe::Result<()> {
         }
     };
 
-    let (command_tx, command_rx) = mpsc::channel::<WorkerCommand>();
+    let (command_tx, command_rx) = mpsc::sync_channel::<WorkerCommand>(1);
     let (event_tx, event_rx) = mpsc::channel::<UiEvent>();
 
     let search_index = Arc::clone(&index);
