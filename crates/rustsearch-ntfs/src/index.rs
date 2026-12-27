@@ -7,13 +7,13 @@
 use std::io;
 use std::path::Path;
 use redb::{Database, ReadableTable, TableDefinition};
-use crate::{UsnJournalInfo, UsnRecordV2};
+use crate::{UsnJournalInfo, UsnRecordV2, UsnRecordV3, UsnRecordV4};
 
 const ENTRIES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("entries");
 const NAMES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("names");
 const NGRAMS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("ngrams");
 const PATH_COMPONENTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("path_components");
-const CHECKPOINTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("checkpoints");
+const CHECKPOINTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("checkpoints");\nconst ENTRIES_128: TableDefinition<&[u8], &[u8]> = TableDefinition::new("entries_128");\nconst EXTENTS_128: TableDefinition<&[u8], &[u8]> = TableDefinition::new("extents_128");
 const FILE_DELETE: u32 = 0x0000_0200;
 const RENAME_OLD_NAME: u32 = 0x0000_1000;
 const RENAME_NEW_NAME: u32 = 0x0000_2000;
@@ -117,6 +117,69 @@ impl IndexStore {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 filename"))?;
         Ok(IndexedEntry { volume_id, file_reference_number: frn,
             parent_file_reference_number, usn, reason, file_attributes, path: name.clone(), name })
+    }
+
+
+    fn key128(volume_id: u64, frn: u128) -> [u8; 24] {
+        let mut key = [0u8; 24];
+        key[..8].copy_from_slice(&volume_id.to_be_bytes());
+        key[8..].copy_from_slice(&frn.to_be_bytes());
+        key
+    }
+
+    /// Store V3 records in a separate 128-bit namespace while the legacy V2
+    /// database remains readable. This avoids truncating file identifiers.
+    pub fn apply_v3_records(&self, volume_id: u64, records: &[UsnRecordV3]) -> io::Result<()> {
+        let write = self.db.begin_write().map_err(db_error)?;
+        {
+            let mut entries = write.open_table(ENTRIES_128).map_err(db_error)?;
+            for record in records {
+                let key = Self::key128(volume_id, record.file_reference_number);
+                if let Some(old) = entries.get(key.as_slice()).map_err(db_error)? {
+                    if record.usn <= i64::from_le_bytes(old.value()[32..40].try_into().unwrap_or([0; 8])) {
+                        continue;
+                    }
+                }
+                let name = record.file_name.as_bytes();
+                let mut value = Vec::with_capacity(48 + name.len());
+                value.extend_from_slice(&record.parent_file_reference_number.to_le_bytes());
+                value.extend_from_slice(&record.usn.to_le_bytes());
+                value.extend_from_slice(&record.timestamp.to_le_bytes());
+                value.extend_from_slice(&record.reason.to_le_bytes());
+                value.extend_from_slice(&record.file_attributes.to_le_bytes());
+                value.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                value.extend_from_slice(name);
+                entries.insert(key.as_slice(), value.as_slice()).map_err(db_error)?;
+            }
+        }
+        write.commit().map_err(db_error)?;
+        Ok(())
+    }
+
+    /// Persist V4 extent-change records separately: V4 carries no filename and
+    /// must not be interpreted as a create/rename event.
+    pub fn apply_v4_extents(&self, volume_id: u64, records: &[UsnRecordV4]) -> io::Result<()> {
+        let write = self.db.begin_write().map_err(db_error)?;
+        {
+            let mut extents = write.open_table(EXTENTS_128).map_err(db_error)?;
+            for record in records {
+                let key = Self::key128(volume_id, record.file_reference_number);
+                let mut value = Vec::with_capacity(32 + record.extents.len() * 16);
+                value.extend_from_slice(&record.parent_file_reference_number.to_le_bytes());
+                value.extend_from_slice(&record.usn.to_le_bytes());
+                value.extend_from_slice(&record.reason.to_le_bytes());
+                value.extend_from_slice(&record.source_info.to_le_bytes());
+                value.extend_from_slice(&record.remaining_extents.to_le_bytes());
+                value.extend_from_slice(&(record.extents.len() as u32).to_le_bytes());
+                for extent in &record.extents {
+                    value.extend_from_slice(&extent.offset.to_le_bytes());
+                    value.extend_from_slice(&extent.length.to_le_bytes());
+                }
+                extents.insert(key.as_slice(), value.as_slice()).map_err(db_error)?;
+            }
+        }
+        write.commit().map_err(db_error)?;
+        Ok(())
     }
 
     /// Atomically apply changes and persist the cursor. FRNs are volume-scoped.
