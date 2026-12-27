@@ -127,7 +127,15 @@ impl eframe::App for RustSearchApp {
                 UiEvent::Metadata(_, _, _) => {},
                 UiEvent::SearchError(id, error) if id == self.generation.load(Ordering::Acquire) => { self.search_pending = false; self.status = error; },
                 UiEvent::SearchError(_, _) => {},
-                UiEvent::Volumes(volumes) => { self.volume_roots = volumes; if !self.query.trim().is_empty() { self.pending_search = Some(Instant::now()); } },
+                UiEvent::Volumes(volumes) => {
+                    self.generation.fetch_add(1, Ordering::AcqRel);
+                    self.results.retain(|entry| volumes.contains_key(&entry.volume_id));
+                    self.progress.retain(|drive, _| volumes.values().any(|root| root == drive));
+                    self.volume_roots = volumes;
+                    self.selected_result = 0;
+                    self.search_pending = false;
+                    if !self.query.trim().is_empty() { self.pending_search = Some(Instant::now()); }
+                },
                 UiEvent::IndexCount(count) => self.index_count = Some(count),
                 UiEvent::Status(status) => self.status = status,
                 UiEvent::IndexProgress(drive, count, complete) => { self.progress.insert(drive, (count, complete)); },
@@ -142,7 +150,7 @@ impl eframe::App for RustSearchApp {
                 },
                 UiEvent::IndexChanged => {
                     if !self.query.trim().is_empty() {
-                        if self.pending_search.is_none() && !self.search_pending { self.pending_search = Some(Instant::now() + Duration::from_millis(750)); }
+                        if self.pending_search.is_none() { self.pending_search = Some(Instant::now() + Duration::from_millis(750)); }
                     }
                 },
             }
@@ -616,7 +624,7 @@ fn database_path() -> PathBuf {
 }
 
 fn sync_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
-    events: &mpsc::Sender<UiEvent>, shutdown: &AtomicBool, buffer: &mut [u8]) {
+    events: &mpsc::Sender<UiEvent>, shutdown: &AtomicBool, buffer: &mut [u8], progress: &mut HashMap<u64, u64>) {
     if shutdown.load(Ordering::Acquire) { return; }
     let volume_id = volume_key(volume);
     let send = |message: String| { let _ = events.send(UiEvent::Status(message)); };
@@ -659,12 +667,14 @@ fn sync_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
                 send(format!("{}: cannot initialize index ({error})", volume.drive));
                 return;
             }
+            progress.remove(&volume_id);
+            let _ = events.send(UiEvent::IndexChanged);
             Some(initial)
         }
     };
 
     if let Some(mut checkpoint) = baseline.take() {
-        let mut processed = 0u64;
+        let mut processed = progress.get(&volume_id).copied().unwrap_or(0);
         let mut last_update = Instant::now() - Duration::from_secs(1);
         let snapshot_usn = checkpoint.last_usn;
         let mut cursor = rustsearch_ntfs::EnumerationCheckpoint {
@@ -686,6 +696,7 @@ fn sync_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
                     }
                     cursor = next;
                     processed = processed.saturating_add(records.len() as u64);
+                    progress.insert(volume_id, processed);
                     if page_completed || last_update.elapsed() >= Duration::from_millis(250) {
                         let _ = events.send(UiEvent::IndexProgress(volume.drive.clone(), processed, page_completed));
                         if let Ok(count) = index.entry_count() { let _ = events.send(UiEvent::IndexCount(count)); }
@@ -693,6 +704,7 @@ fn sync_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
                         last_update = Instant::now();
                     }
                     if page_completed {
+                        progress.remove(&volume_id);
                         break;
                     }
                     if slice_started.elapsed() >= Duration::from_secs(2) { return; }
@@ -754,6 +766,7 @@ fn run_indexing(index: Arc<IndexStore>, events: mpsc::Sender<UiEvent>, shutdown:
     let mut last_discovery = None::<Instant>;
     let mut last_count = None;
     let mut replay_buffer = vec![0u8; 1024 * 1024];
+    let mut progress = HashMap::new();
     while !shutdown.load(Ordering::Acquire) {
         if last_discovery.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
             last_discovery = Some(Instant::now());
@@ -768,6 +781,7 @@ fn run_indexing(index: Arc<IndexStore>, events: mpsc::Sender<UiEvent>, shutdown:
                     if found.is_empty() && !volumes.is_empty() {
                         let _ = events.send(UiEvent::Status("No accessible fixed NTFS volumes found.".into()));
                     }
+                    progress.retain(|id, _| roots.contains_key(id));
                     volumes = found;
                 }
                 Err(error) => {
@@ -777,7 +791,7 @@ fn run_indexing(index: Arc<IndexStore>, events: mpsc::Sender<UiEvent>, shutdown:
         }
         for volume in &volumes {
             if shutdown.load(Ordering::Acquire) { break; }
-            sync_volume(&index, volume, &events, &shutdown, &mut replay_buffer);
+            sync_volume(&index, volume, &events, &shutdown, &mut replay_buffer, &mut progress);
         }
         if let Ok(count) = index.entry_count() {
             if last_count != Some(count) {
