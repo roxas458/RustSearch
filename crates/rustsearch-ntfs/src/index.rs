@@ -540,12 +540,17 @@ impl IndexStore {
 
     fn search_subtree_snapshot(read: &redb::ReadTransaction, volume_id: u64, root: FileReferenceNumber,
         query: &str, limit: usize) -> io::Result<Vec<UnifiedEntry>> {
+        Ok(Self::search_subtree_paths(read, volume_id, root, query, limit, "")?.into_iter().map(|(entry, _)| entry).collect())
+    }
+
+    fn search_subtree_paths(read: &redb::ReadTransaction, volume_id: u64, root: FileReferenceNumber,
+        query: &str, limit: usize, prefix: &str) -> io::Result<Vec<(UnifiedEntry, String)>> {
         let mut results = Vec::with_capacity(limit.min(256));
         if limit == 0 { return Ok(results); }
         let parents = read.open_table(UNIFIED_PARENTS).map_err(db_error)?;
         let entries = read.open_table(MIGRATED).map_err(db_error)?;
         let needle = query.replace('/', "\\").to_lowercase();
-        let mut stack = vec![(root, None::<u128>, String::new())];
+        let mut stack = vec![(root, None::<u128>, prefix.to_owned())];
         let mut active = std::collections::HashSet::new();
         active.insert(root);
         while let Some((parent, after, path)) = stack.last_mut() {
@@ -577,7 +582,7 @@ impl IndexStore {
             let child_path = if path.is_empty() { entry.name.clone() } else { format!("{}\\{}", path, entry.name) };
             let directory = entry.file_attributes & 0x10 != 0;
             if child_path.to_lowercase().contains(&needle) {
-                results.push(entry);
+                results.push((entry, child_path.clone()));
                 if results.len() >= limit { break; }
             }
             if directory {
@@ -627,6 +632,56 @@ impl IndexStore {
                 }
                 parts.reverse();
                 results.push((entry, parts.join("\\")));
+            }
+            return Ok(results);
+        }
+        // A complete interior component must match an indexed name exactly.
+        // Use it as a safe candidate filter for multi-component path queries.
+        let path_anchor = if mode == 2 {
+            let components: Vec<_> = needle.split('\\').collect();
+            if components.len() >= 3 {
+                components[1..components.len()-1].iter().copied()
+                    .filter(|c| !c.is_empty() && *c != ".")
+                    .max_by_key(|c| c.len())
+            } else { None }
+        } else { None };
+        if let Some(anchor) = path_anchor {
+            let mut low = anchor.as_bytes().to_vec();
+            let mut high = low.clone();
+            low.push(0);
+            high.push(1);
+            let mut seen = std::collections::HashSet::new();
+            for item in names.range(low.as_slice()..high.as_slice()).map_err(db_error)? {
+                let (posting, _) = item.map_err(db_error)?;
+                let p = posting.value();
+                if p.len() < 25 { return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid name posting")); }
+                let key = &p[p.len()-24..];
+                let volume = u64::from_be_bytes(key[..8].try_into().unwrap());
+                let root = u128::from_be_bytes(key[8..].try_into().unwrap());
+                let Some(row) = entries.get(key).map_err(db_error)? else { continue; };
+                let root_entry = UnifiedEntry::decode(volume, root, row.value())?;
+                if root_entry.file_attributes & 0x10 == 0 { continue; }
+                let mut prefix = vec![root_entry.name];
+                let mut visited = std::collections::HashSet::new();
+                visited.insert(root);
+                let mut parent = root_entry.parent_file_reference_number;
+                while visited.insert(parent) {
+                    let key = Self::key128(volume, parent);
+                    let Some(row) = entries.get(key.as_slice()).map_err(db_error)? else { break; };
+                    let ancestor = UnifiedEntry::decode(volume, parent, row.value())?;
+                    if !ancestor.name.is_empty() && ancestor.name != "." { prefix.push(ancestor.name); }
+                    parent = ancestor.parent_file_reference_number;
+                }
+                prefix.reverse();
+                let prefix = prefix.join("\\");
+                // Filter on the complete path during traversal, not after applying the limit.
+                let scoped = Self::search_subtree_paths(&read, volume, root, needle, limit, &prefix)?;
+                for (entry, path) in scoped {
+                    if seen.insert((volume, entry.file_reference_number)) {
+                        results.push((entry, path));
+                        if results.len() >= limit { return Ok(results); }
+                    }
+                }
             }
             return Ok(results);
         }
