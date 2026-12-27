@@ -178,7 +178,7 @@ mod win {
         }
     }
 
-    pub(super) fn discover_volumes() -> Result<Vec<NtfsVolume>, NtfsError> {
+    pub fn discover_volumes() -> Result<Vec<NtfsVolume>, NtfsError> {
         let mask = unsafe { GetLogicalDrives() };
         if mask == 0 {
             return Err(last_error("GetLogicalDrives"));
@@ -282,7 +282,7 @@ mod win {
         Ok(returned as usize)
     }
 
-    pub(super) fn query_journal(volume: &NtfsVolume) -> Result<UsnJournalInfo, NtfsError> {
+    pub fn query_journal(volume: &NtfsVolume) -> Result<UsnJournalInfo, NtfsError> {
         let handle = open_volume(volume)?;
         let mut data = QueryUsnJournalDataV0::default();
         let mut output = [0u8; std::mem::size_of::<QueryUsnJournalDataV0>()];
@@ -314,10 +314,10 @@ mod win {
         })
     }
 
-    pub(super) fn enumerate_mft_page(
+    pub fn enumerate_mft_page(
         volume: &NtfsVolume,
         checkpoint: EnumerationCheckpoint,
-    ) -> Result<(Vec<super::UsnRecordV2>, EnumerationCheckpoint, bool), NtfsError> {
+    ) -> Result<(Vec<crate::UsnRecordV2>, EnumerationCheckpoint, bool), NtfsError> {
         let handle = open_volume(volume)?;
         let request = MftEnumDataV0 {
             start_file_reference_number: checkpoint.next_file_reference_number,
@@ -358,7 +358,7 @@ mod win {
 
         // Parse a single bounded page in parallel; the 1 MiB page buffer caps
         // temporary memory regardless of total volume size.
-        let records: Vec<super::UsnRecordV2> = raw_records
+        let records: Vec<crate::UsnRecordV2> = raw_records
             .into_par_iter()
             .filter_map(|record| {
                 if record.len() < USN_RECORD_V2_HEADER_SIZE
@@ -366,7 +366,7 @@ mod win {
                 {
                     return None;
                 }
-                super::parse_usn_record_v2(record).ok()
+                crate::parse_usn_record_v2(record).ok()
             })
             .collect();
 
@@ -377,14 +377,14 @@ mod win {
         Ok((records, next, false))
     }
 
-    pub(super) fn enumerate_mft<F>(
+    pub fn enumerate_mft<F>(
         volume: &NtfsVolume,
         mut checkpoint: EnumerationCheckpoint,
         cancel: &AtomicBool,
         mut on_record: F,
     ) -> Result<EnumerationStats, NtfsError>
     where
-        F: FnMut(super::UsnRecordV2),
+        F: FnMut(crate::UsnRecordV2),
     {
         let handle = open_volume(volume)?;
         let mut records_seen = 0u64;
@@ -443,7 +443,7 @@ mod win {
 
                 let record = &buffer[offset..offset + length];
                 if u16::from_le_bytes([record[4], record[5]]) == 2 {
-                    match super::parse_usn_record_v2(record) {
+                    match crate::parse_usn_record_v2(record) {
                         Ok(parsed) => {
                             records_seen += 1;
                             on_record(parsed);
@@ -463,14 +463,14 @@ mod win {
         }
     }
 
-    pub(super) fn wait_journal_page(
+    pub fn wait_journal_page(
         volume: &NtfsVolume,
         journal: UsnJournalInfo,
         start_usn: i64,
         reason_mask: u32,
         timeout_ms: u64,
         output: &mut [u8],
-    ) -> Result<(i64, Vec<super::UsnRecordV2>), NtfsError> {
+    ) -> Result<(i64, Vec<crate::UsnRecordV2>), NtfsError> {
         let handle = open_volume(volume)?;
         let request = ReadUsnJournalDataV0 {
             start_usn,
@@ -497,20 +497,20 @@ mod win {
             if length < 8 || length > returned - offset { return Err(NtfsError::MalformedBuffer); }
             let record = &output[offset..offset + length];
             if record.len() >= 6 && u16::from_le_bytes([record[4], record[5]]) == 2 {
-                if let Ok(parsed) = super::parse_usn_record_v2(record) { records.push(parsed); }
+                if let Ok(parsed) = crate::parse_usn_record_v2(record) { records.push(parsed); }
             }
             offset += length;
         }
         Ok((next_usn, records))
     }
 
-    pub(super) fn read_journal_page(
+    pub fn read_journal_page(
         volume: &NtfsVolume,
         journal: UsnJournalInfo,
         start_usn: i64,
         reason_mask: u32,
         output: &mut [u8],
-    ) -> Result<(i64, Vec<super::UsnRecordV2>), NtfsError> {
+    ) -> Result<(i64, Vec<crate::UsnRecordV2>), NtfsError> {
         let handle = open_volume(volume)?;
         let request = ReadUsnJournalDataV0 {
             start_usn,
@@ -542,7 +542,7 @@ mod win {
             if length < 8 || length > returned - offset { break; }
             let record = &output[offset..offset + length];
             if record.len() >= 6 && u16::from_le_bytes([record[4], record[5]]) == 2 {
-                if let Ok(parsed) = super::parse_usn_record_v2(record) {
+                if let Ok(parsed) = crate::parse_usn_record_v2(record) {
                     records.push(parsed);
                 }
             }
@@ -573,7 +573,7 @@ pub fn enumerate_mft<F>(
     _on_record: F,
 ) -> Result<EnumerationStats, NtfsError>
 where
-    F: FnMut(super::UsnRecordV2),
+    F: FnMut(crate::UsnRecordV2),
 {
     Ok(EnumerationStats {
         records_seen: 0,
@@ -588,7 +588,7 @@ where
 pub fn enumerate_mft_page(
     _volume: &NtfsVolume,
     checkpoint: EnumerationCheckpoint,
-) -> Result<(Vec<super::UsnRecordV2>, EnumerationCheckpoint, bool), NtfsError> {
+) -> Result<(Vec<crate::UsnRecordV2>, EnumerationCheckpoint, bool), NtfsError> {
     Err(NtfsError::UnsupportedPlatform)
 }
 
@@ -600,7 +600,7 @@ pub fn wait_journal_page(
     _reason_mask: u32,
     _timeout_ms: u64,
     _output: &mut [u8],
-) -> Result<(i64, Vec<super::UsnRecordV2>), NtfsError> {
+) -> Result<(i64, Vec<crate::UsnRecordV2>), NtfsError> {
     Err(NtfsError::UnsupportedPlatform)
 }
 
@@ -611,7 +611,7 @@ pub fn read_journal_page(
     _start_usn: i64,
     _reason_mask: u32,
     _output: &mut [u8],
-) -> Result<(i64, Vec<super::UsnRecordV2>), NtfsError> {
+) -> Result<(i64, Vec<crate::UsnRecordV2>), NtfsError> {
     Err(NtfsError::UnsupportedPlatform)
 }
 
