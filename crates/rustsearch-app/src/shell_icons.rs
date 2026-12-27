@@ -5,9 +5,8 @@ mod platform {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::sync::{Mutex, OnceLock};
-    use windows_sys::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON};
-    use windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon;
-
+    use windows_sys::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_SYSICONINDEX, SHGFI_SMALLICON};
+    
     static CACHE: OnceLock<Mutex<HashMap<String, i32>>> = OnceLock::new();
 
     /// Returns the Shell's system image-list index for a file extension or folder.
@@ -27,11 +26,10 @@ mod platform {
         let mut info: SHFILEINFOW = unsafe { std::mem::zeroed() };
         let result = unsafe {
             SHGetFileInfoW(wide.as_ptr(), 0, &mut info, std::mem::size_of::<SHFILEINFOW>() as u32,
-                SHGFI_ICON | SHGFI_SMALLICON)
+                SHGFI_SYSICONINDEX | SHGFI_SMALLICON)
         };
         if result == 0 { return None; }
         let index = info.iIcon;
-        if !info.hIcon.is_null() { unsafe { DestroyIcon(info.hIcon); } }
         if let Ok(mut guard) = cache.lock() {
             if guard.len() >= 512 { guard.clear(); }
             guard.insert(key, index);
