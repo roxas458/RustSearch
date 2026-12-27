@@ -549,6 +549,10 @@ fn localized_status(status: &str, language: Language) -> String {
     if language == Language::English { return status.to_owned(); }
     let translations = [
         ("Opening local index", "Открытие локального индекса"),
+        ("Opening index database", "Открытие базы индекса"),
+        ("Index database ready.", "База индекса готова."),
+        ("Cannot open RustSearch index", "Не удалось открыть индекс RustSearch"),
+        ("Search worker unavailable. Restart RustSearch.", "Поиск недоступен. Перезапустите RustSearch."),
         ("Building index for", "Индексация диска"),
         ("journal unavailable", "журнал недоступен"),
         ("checkpoint read failed", "ошибка чтения контрольной точки"),
@@ -1030,7 +1034,9 @@ fn run_app() -> eframe::Result<()> {
 
     let event_context = Arc::new(Mutex::new(None::<egui::Context>));
     #[cfg(windows)]
-    let _tray_icon = {
+    let tray_context = Arc::clone(&event_context);
+    #[cfg(windows)]
+    let create_tray = move || {
         use tray_icon::{menu::{Menu, MenuItem, MenuEvent}, Icon, TrayIconBuilder};
         let menu = Menu::new();
         let language = load_language();
@@ -1041,7 +1047,7 @@ fn run_app() -> eframe::Result<()> {
         let show_id = show.id().clone();
         let exit_id = exit.id().clone();
         let tray_events = event_tx.clone();
-        let repaint = Arc::clone(&event_context);
+        let repaint = Arc::clone(&tray_context);
         MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
             if event.id == show_id { let _ = tray_events.send(UiEvent::TrayShow); }
             if event.id == exit_id { let _ = tray_events.send(UiEvent::TrayExit); }
@@ -1055,9 +1061,9 @@ fn run_app() -> eframe::Result<()> {
     };
 
     #[cfg(windows)]
-    let tray_available = _tray_icon.is_some();
-    #[cfg(not(windows))]
-    let tray_available = false;
+    let tray_storage = std::rc::Rc::new(std::cell::RefCell::new(None));
+    #[cfg(windows)]
+    let tray_for_app = tray_storage.clone();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("RustSearch")
@@ -1073,6 +1079,10 @@ fn run_app() -> eframe::Result<()> {
         options,
         Box::new(move |creation_context| {
             if let Ok(mut context) = event_context.lock() { *context = Some(creation_context.egui_ctx.clone()); }
+            #[cfg(windows)]
+            let tray_available = { let tray = create_tray(); let available = tray.is_some(); *tray_for_app.borrow_mut() = tray; available };
+            #[cfg(not(windows))]
+            let tray_available = false;
             let app = RustSearchApp::new(command_tx, event_rx, tray_available, app_shutdown, generation);
             creation_context.egui_ctx.set_visuals(if app.dark_theme { egui::Visuals::dark() } else { egui::Visuals::light() });
             Ok(Box::new(app))
