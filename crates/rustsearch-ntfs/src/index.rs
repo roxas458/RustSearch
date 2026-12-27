@@ -202,6 +202,21 @@ impl IndexStore {
         Ok(count)
     }
 
+    /// Discard a prepared snapshot without touching the live index or cursors.
+    pub fn discard_legacy_migration(&self) -> io::Result<()> {
+        let write = self.db.begin_write().map_err(db_error)?;
+        {
+            let mut schema = write.open_table(SCHEMA).map_err(db_error)?;
+            schema.remove("legacy_snapshot_version").map_err(db_error)?;
+            schema.remove("legacy_snapshot_count").map_err(db_error)?;
+        }
+        write.delete_table(MIGRATED).map_err(db_error)?;
+        write.delete_table(MIGRATED_NAMES).map_err(db_error)?;
+        write.delete_table(MIGRATED_GRAMS).map_err(db_error)?;
+        write.commit().map_err(db_error)?;
+        Ok(())
+    }
+
     /// Verify the shadow snapshot against the current legacy source.
     /// A changed source invalidates the snapshot; this does not activate it.
     pub fn validate_legacy_migration(&self) -> io::Result<u64> {
