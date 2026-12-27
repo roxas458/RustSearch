@@ -403,12 +403,19 @@ impl IndexStore {
                     p.extend_from_slice(&entry.file_reference_number.to_be_bytes());
                     p
                 };
-                if let Some(old) = old {
-                    names.remove(posting(&old.name).as_slice()).map_err(db_error)?;
-                    for gram in Self::grams(&old.name) {
-                        grams.remove(posting(&gram).as_slice()).map_err(db_error)?;
+                let deleting = entry.reason & FILE_DELETE != 0;
+                let name_changed = old.as_ref().is_none_or(|v| v.name.to_lowercase() != entry.name.to_lowercase());
+                let parent_changed = old.as_ref().is_none_or(|v| v.parent_file_reference_number != entry.parent_file_reference_number);
+                if let Some(old) = old.as_ref() {
+                    if deleting || name_changed {
+                        names.remove(posting(&old.name).as_slice()).map_err(db_error)?;
+                        for gram in Self::grams(&old.name) {
+                            grams.remove(posting(&gram).as_slice()).map_err(db_error)?;
+                        }
                     }
-                    parents.remove(parent_key(old.parent_file_reference_number).as_slice()).map_err(db_error)?;
+                    if deleting || parent_changed {
+                        parents.remove(parent_key(old.parent_file_reference_number).as_slice()).map_err(db_error)?;
+                    }
                 }
                 if entry.reason & FILE_DELETE != 0 {
                     entries.remove(key.as_slice()).map_err(db_error)?;
@@ -416,11 +423,15 @@ impl IndexStore {
                 } else {
                     let row = entry.encode()?;
                     entries.insert(key.as_slice(), row.as_slice()).map_err(db_error)?;
-                    names.insert(posting(&entry.name).as_slice(), &[][..]).map_err(db_error)?;
-                    for gram in Self::grams(&entry.name) {
-                        grams.insert(posting(&gram).as_slice(), &[][..]).map_err(db_error)?;
+                    if name_changed {
+                        names.insert(posting(&entry.name).as_slice(), &[][..]).map_err(db_error)?;
+                        for gram in Self::grams(&entry.name) {
+                            grams.insert(posting(&gram).as_slice(), &[][..]).map_err(db_error)?;
+                        }
                     }
-                    parents.insert(parent_key(entry.parent_file_reference_number).as_slice(), &[][..]).map_err(db_error)?;
+                    if parent_changed {
+                        parents.insert(parent_key(entry.parent_file_reference_number).as_slice(), &[][..]).map_err(db_error)?;
+                    }
                     tombstones.remove(key.as_slice()).map_err(db_error)?;
                 }
             }
