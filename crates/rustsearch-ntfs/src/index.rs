@@ -40,6 +40,7 @@ pub struct IndexedEntry {
     pub reason: u32,
     pub file_attributes: u32,
     pub name: String,
+    pub path: String,
 }
 
 pub struct IndexStore { db: Database }
@@ -230,7 +231,24 @@ impl IndexStore {
             let frn = u64::from_be_bytes(key[split + 8..].try_into().unwrap());
             let entry_key = Self::key(volume_id, frn);
             if let Some(value) = entries.get(entry_key.as_slice()).map_err(db_error)? {
-                results.push(Self::decode(volume_id, frn, value.value())?);
+                let mut entry = Self::decode(volume_id, frn, value.value())?;
+                let mut current = frn;
+                let mut visited = std::collections::HashSet::new();
+                let mut parts = Vec::new();
+                for _ in 0..128 {
+                    if !visited.insert(current) { break; }
+                    let parent_key = Self::key(volume_id, current);
+                    let Some(parent_value) = entries.get(parent_key.as_slice()).map_err(db_error)? else { break; };
+                    let parent = Self::decode(volume_id, current, parent_value.value())?;
+                    if !parent.name.is_empty() && parent.parent_file_reference_number != current {
+                        parts.push(parent.name);
+                    }
+                    if parent.parent_file_reference_number == current { break; }
+                    current = parent.parent_file_reference_number;
+                }
+                parts.reverse();
+                entry.path = parts.join("\\");
+                results.push(entry);
                 if results.len() >= limit { break; }
             }
         }
