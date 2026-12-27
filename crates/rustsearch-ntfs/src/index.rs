@@ -7,7 +7,7 @@
 use std::io;
 use std::path::Path;
 use redb::{Database, ReadableTable, TableDefinition};
-use crate::UsnRecordV2;
+use crate::{UsnJournalInfo, UsnRecordV2};
 
 const ENTRIES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("entries");
 const NAMES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("names");
@@ -21,6 +21,13 @@ pub struct IndexCheckpoint {
     pub journal_id: u64,
     pub last_usn: i64,
     pub next_file_reference_number: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JournalState {
+    Current,
+    ReplayAvailable,
+    FullRescanRequired,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,6 +155,24 @@ impl IndexStore {
             last_usn: i64::from_le_bytes(bytes[8..16].try_into().unwrap()),
             next_file_reference_number: u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
         }))
+    }
+
+    /// Decide whether a saved USN cursor can be replayed safely.
+    pub fn journal_state(&self, volume_id: u64, journal: UsnJournalInfo) -> io::Result<JournalState> {
+        let Some(saved) = self.checkpoint(volume_id)? else {
+            return Ok(JournalState::FullRescanRequired);
+        };
+        if saved.journal_id != journal.journal_id
+            || saved.last_usn < journal.lowest_valid_usn
+            || saved.last_usn > journal.next_usn
+        {
+            return Ok(JournalState::FullRescanRequired);
+        }
+        if saved.last_usn == journal.next_usn {
+            Ok(JournalState::Current)
+        } else {
+            Ok(JournalState::ReplayAvailable)
+        }
     }
 
     /// Prefix lookup traverses only the matching range in the on-disk B-tree.
