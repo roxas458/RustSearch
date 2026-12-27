@@ -121,4 +121,4 @@ pub use windows::{
     UsnJournalInfo,
 };
 
-pub use index::{IndexCheckpoint, IndexWriter};
+pub use index::{IndexCheckpoint, IndexStore, IndexedEntry};
