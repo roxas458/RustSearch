@@ -524,6 +524,8 @@ impl IndexStore {
         } else {
             names.iter().map_err(db_error)?
         };
+        // Cache only within this read snapshot; renames cannot leave stale paths.
+        let mut ancestors: std::collections::HashMap<(u64, u128), Option<(String, u128)>> = std::collections::HashMap::new();
         for item in &mut candidates {
             let (posting, _) = item.map_err(db_error)?;
             let p = posting.value();
@@ -540,13 +542,21 @@ impl IndexStore {
             visited.insert(frn);
             let mut parent = entry.parent_file_reference_number;
             while visited.insert(parent) {
-                let key = Self::key128(volume, parent);
-                let Some(row) = entries.get(key.as_slice()).map_err(db_error)? else { break; };
-                let ancestor = UnifiedEntry::decode(volume, parent, row.value())?;
-                if !ancestor.name.is_empty() && ancestor.name != "." {
-                    parts.push(ancestor.name);
+                let cache_key = (volume, parent);
+                if !ancestors.contains_key(&cache_key) {
+                    if ancestors.len() >= 4096 { ancestors.clear(); }
+                    let key = Self::key128(volume, parent);
+                    let value = entries.get(key.as_slice()).map_err(db_error)?
+                        .map(|row| UnifiedEntry::decode(volume, parent, row.value()))
+                        .transpose()?
+                        .map(|ancestor| (ancestor.name, ancestor.parent_file_reference_number));
+                    ancestors.insert(cache_key, value);
                 }
-                parent = ancestor.parent_file_reference_number;
+                let Some(Some((name, next_parent))) = ancestors.get(&cache_key) else { break; };
+                if !name.is_empty() && name != "." {
+                    parts.push(name.clone());
+                }
+                parent = *next_parent;
             }
             parts.reverse();
             let path = parts.join("\\");
