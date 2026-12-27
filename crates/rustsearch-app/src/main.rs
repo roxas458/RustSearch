@@ -1,3 +1,4 @@
+mod shell_icons;
 mod branding;
 use eframe::egui;
 use rustsearch_ntfs::{
@@ -715,6 +716,9 @@ fn main() -> eframe::Result<()> {
                             for entry in &results {
                                 if metadata_shutdown.load(Ordering::Acquire) || lock.lock().map(|p| p.is_some()).unwrap_or(true) { break; }
                                 let key = (entry.volume_id, entry.file_reference_number);
+                                let is_directory = entry.file_attributes & 0x10 != 0;
+                                let extension = std::path::Path::new(&entry.name).extension().and_then(|v| v.to_str());
+                                let _shell_icon_index = shell_icons::system_icon_index(extension, is_directory);
                                 if let Some((usn, loaded, cached)) = metadata_cache.get(&key) {
                                     if *usn == entry.usn && loaded.elapsed() < Duration::from_secs(5) { details.insert(key, cached.clone()); continue; }
                                 }
