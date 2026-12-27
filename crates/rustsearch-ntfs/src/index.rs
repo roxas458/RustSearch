@@ -121,12 +121,18 @@ impl IndexStore {
             let mut ngrams = write.open_table(NGRAMS).map_err(db_error)?;
             let mut checkpoints = write.open_table(CHECKPOINTS).map_err(db_error)?;
             for record in records {
+                // Ignore duplicate or out-of-order journal events. The checkpoint
+                // and entries advance atomically, so replayed USNs cannot roll data back.
+                let key = Self::key(volume_id, record.file_reference_number);
+                if let Some(existing) = entries.get(key.as_slice()).map_err(db_error)? {
+                    let current = Self::decode(volume_id, record.file_reference_number, existing.value())?;
+                    if record.usn <= current.usn { continue; }
+                }
                 // Keep the old row until the paired NEW_NAME record arrives.
                 if record.reason & RENAME_OLD_NAME != 0
                     && record.reason & RENAME_NEW_NAME == 0
                     && record.reason & FILE_DELETE == 0 { continue; }
 
-                let key = Self::key(volume_id, record.file_reference_number);
                 if let Some(old) = entries.get(key.as_slice()).map_err(db_error)? {
                     let old_entry = Self::decode(volume_id, record.file_reference_number, old.value())?;
                     let old_name_key = Self::name_key(&old_entry.name, volume_id, record.file_reference_number);
@@ -191,6 +197,7 @@ impl IndexStore {
         {
             let mut entries = write.open_table(ENTRIES).map_err(db_error)?;
             let mut names = write.open_table(NAMES).map_err(db_error)?;
+            let mut ngrams = write.open_table(NGRAMS).map_err(db_error)?;
             let mut checkpoints = write.open_table(CHECKPOINTS).map_err(db_error)?;
             let mut lower = volume_id.to_be_bytes().to_vec();
             lower.extend_from_slice(&0u64.to_be_bytes());
