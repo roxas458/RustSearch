@@ -13,11 +13,13 @@ RustSearch is an open-source Rust desktop application aiming for instant filenam
 - `FSCTL_QUERY_USN_JOURNAL` and `FSCTL_READ_USN_JOURNAL` access.
 - Bounds-checked USN_RECORD_V2 parsing and Unicode filename support.
 - Transactional redb storage: primary file-reference table, secondary name-prefix table, and per-volume checkpoints.
+- Lazy path reconstruction from parent file references; full paths are not duplicated for every row.
 - Atomic application of each USN page together with its cursor.
 - Create/update, delete, and paired rename-new-name handling with stale secondary-key removal.
 - Journal ID and lowest-valid-USN checks to detect rollover and request a safe rebuild.
 - Persistent MFT-completion marker so an interrupted first scan is not mistaken for a complete index.
-- Prefix search through an on-disk B-tree range rather than loading the full file catalogue into memory.
+- Case-insensitive prefix search through an on-disk B-tree range rather than loading the full file catalogue into memory.
+- GUI search results connected to the live index, with asynchronous queries and resolved relative paths.
 - Background MFT indexing and periodic USN Journal replay, separate from the GUI thread.
 - Debounced GUI search and asynchronous result delivery.
 - Bounded two-thread Rayon pool and short pauses between MFT pages.
@@ -26,7 +28,7 @@ RustSearch is an open-source Rust desktop application aiming for instant filenam
 
 - USN_RECORD_V3/V4 are not implemented yet; unsupported record versions are skipped.
 - Search currently uses case-insensitive filename-prefix matching, not arbitrary substring or content search.
-- Search results currently show filename, volume serial, and file reference; full path reconstruction and open-in-Explorer actions remain to be integrated.
+- Search currently supports filename prefixes only; substring matching, drive-letter labels, and open-in-Explorer actions remain to be integrated.
 - Non-drive-letter NTFS mount points and removable/non-fixed volumes are not enumerated.
 - Journal rollover triggers a rebuild on the next synchronization pass; a full recovery UX is still needed.
 - Access to raw NTFS volume metadata may require running with suitable Windows permissions.
