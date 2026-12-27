@@ -603,7 +603,14 @@ fn open_path_async(path: String) {
                 )
             };
             if (result as isize) <= 32 {
-                eprintln!("Windows ShellExecuteW failed to open {path}: {result:?}");
+                let message: Vec<u16> = format!("Windows could not open this item (Shell error {}).\\n\\n{}", result as isize, path).encode_utf16().chain(Some(0)).collect();
+                let title: Vec<u16> = "RustSearch — Open item".encode_utf16().chain(Some(0)).collect();
+                unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
+                        std::ptr::null_mut(), message.as_ptr(), title.as_ptr(),
+                        windows_sys::Win32::UI::WindowsAndMessaging::MB_OK | windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONWARNING,
+                    );
+                }
             }
         }
         #[cfg(not(windows))]
