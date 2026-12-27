@@ -136,9 +136,12 @@ impl IndexStore {
             for record in records {
                 let key = Self::key128(volume_id, record.file_reference_number);
                 if let Some(old) = entries.get(key.as_slice()).map_err(db_error)? {
-                    if record.usn <= i64::from_le_bytes(old.value()[16..24].try_into().unwrap_or([0; 8])) {
-                        continue;
+                    let old_bytes = old.value();
+                    if old_bytes.len() < 24 {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated V3 index row"));
                     }
+                    let old_usn = i64::from_le_bytes(old_bytes[16..24].try_into().unwrap());
+                    if record.usn <= old_usn { continue; }
                 }
                 let name = record.file_name.as_bytes();
                 let mut value = Vec::with_capacity(48 + name.len());
@@ -164,7 +167,15 @@ impl IndexStore {
             let mut extents = write.open_table(EXTENTS_128).map_err(db_error)?;
             for record in records {
                 let key = Self::key128(volume_id, record.file_reference_number);
-                let mut value = Vec::with_capacity(32 + record.extents.len() * 16);
+                if let Some(old) = extents.get(key.as_slice()).map_err(db_error)? {
+                    let old_bytes = old.value();
+                    if old_bytes.len() < 24 {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated V4 extent row"));
+                    }
+                    let old_usn = i64::from_le_bytes(old_bytes[16..24].try_into().unwrap());
+                    if record.usn <= old_usn { continue; }
+                }
+                let mut value = Vec::with_capacity(40 + record.extents.len() * 16);
                 value.extend_from_slice(&record.parent_file_reference_number.to_le_bytes());
                 value.extend_from_slice(&record.usn.to_le_bytes());
                 value.extend_from_slice(&record.reason.to_le_bytes());
