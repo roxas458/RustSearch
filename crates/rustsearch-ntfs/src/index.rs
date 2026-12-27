@@ -21,6 +21,7 @@ pub struct IndexCheckpoint {
     pub journal_id: u64,
     pub last_usn: i64,
     pub next_file_reference_number: u64,
+    pub mft_complete: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,10 +131,11 @@ impl IndexStore {
                 entries.insert(key.as_slice(), encoded.as_slice()).map_err(db_error)?;
                 names.insert(name_key.as_slice(), &[][..]).map_err(db_error)?;
             }
-            let mut bytes = Vec::with_capacity(24);
+            let mut bytes = Vec::with_capacity(25);
             bytes.extend_from_slice(&checkpoint.journal_id.to_le_bytes());
             bytes.extend_from_slice(&checkpoint.last_usn.to_le_bytes());
             bytes.extend_from_slice(&checkpoint.next_file_reference_number.to_le_bytes());
+            bytes.push(u8::from(checkpoint.mft_complete));
             checkpoints.insert(volume_id.to_be_bytes().as_slice(), bytes.as_slice()).map_err(db_error)?;
         }
         write.commit().map_err(db_error)?;
@@ -147,13 +149,14 @@ impl IndexStore {
             return Ok(None);
         };
         let bytes = value.value();
-        if bytes.len() != 24 {
+        if bytes.len() != 25 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid checkpoint"));
         }
         Ok(Some(IndexCheckpoint {
             journal_id: u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
             last_usn: i64::from_le_bytes(bytes[8..16].try_into().unwrap()),
             next_file_reference_number: u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
+            mft_complete: bytes[24] != 0,
         }))
     }
 
@@ -191,7 +194,8 @@ impl IndexStore {
         let Some(saved) = self.checkpoint(volume_id)? else {
             return Ok(JournalState::FullRescanRequired);
         };
-        if saved.journal_id != journal.journal_id
+        if !saved.mft_complete
+            || saved.journal_id != journal.journal_id
             || saved.last_usn < journal.lowest_valid_usn
             || saved.last_usn > journal.next_usn
         {
@@ -257,11 +261,11 @@ mod tests {
                 parent_file_reference_number: 2, usn: 100, timestamp: 0,
                 reason: 0x100, file_attributes: 0x80, file_name: "Report.txt".into() };
             index.apply_usn_page(7, &[record.clone()], IndexCheckpoint {
-                journal_id: 44, last_usn: 100, next_file_reference_number: 0 }).unwrap();
+                journal_id: 44, last_usn: 100, next_file_reference_number: 0, mft_complete: true }).unwrap();
             let renamed = UsnRecordV2 { usn: 101, reason: RENAME_NEW_NAME,
                 file_name: "Renamed.txt".into(), ..record };
             index.apply_usn_page(7, &[renamed], IndexCheckpoint {
-                journal_id: 44, last_usn: 101, next_file_reference_number: 0 }).unwrap();
+                journal_id: 44, last_usn: 101, next_file_reference_number: 0, mft_complete: true }).unwrap();
             assert!(index.search("report", 10).unwrap().is_empty());
             assert_eq!(index.search("renamed", 10).unwrap().len(), 1);
             assert_eq!(index.checkpoint(7).unwrap().unwrap().last_usn, 101);
