@@ -10,6 +10,7 @@ use std::sync::{mpsc, Arc, Mutex, atomic::{AtomicBool, Ordering}};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[derive(Clone)]
 struct FileDetails {
     size: Option<u64>,
     modified: Option<String>,
@@ -40,6 +41,7 @@ struct RustSearchApp {
     dark_theme: bool,
     sort_column: u8,
     sort_descending: bool,
+    selected_result: usize,
     results: Vec<IndexedEntry>,
     details: HashMap<(u64, u128), FileDetails>,
     status: String,
@@ -65,6 +67,7 @@ impl RustSearchApp {
             dark_theme: true,
             sort_column: 0,
             sort_descending: false,
+            selected_result: 0,
             results: Vec::new(),
             details: HashMap::new(),
             status: "Opening local index…".into(),
@@ -92,7 +95,7 @@ impl eframe::App for RustSearchApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(event) = self.event_rx.try_recv() {
             match event {
-                UiEvent::SearchResults(query, results) if query == self.query => { self.results = results; self.details.clear(); self.sort_dirty = true; },
+                UiEvent::SearchResults(query, results) if query == self.query => { self.results = results; self.selected_result = 0; self.sort_dirty = true; },
                 UiEvent::SearchResults(_, _) => {},
                 UiEvent::Metadata(query, details) if query == self.query => self.details = details,
                 UiEvent::Metadata(_, _) => {},
@@ -148,6 +151,17 @@ impl eframe::App for RustSearchApp {
             if response.changed() {
                 self.pending_search = Some(Instant::now() + Duration::from_millis(90));
                 ctx.request_repaint_after(Duration::from_millis(90));
+            }
+            if !self.results.is_empty() {
+                if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) { self.selected_result = (self.selected_result + 1).min(self.results.len() - 1); }
+                if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) { self.selected_result = self.selected_result.saturating_sub(1); }
+                if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    if let Some(entry) = self.results.get(self.selected_result) {
+                        if let Some(root) = self.volume_roots.get(&entry.volume_id) {
+                            open_path_async(format!("{}\\{}", root.trim_end_matches('\\'), entry.path));
+                        }
+                    }
+                }
             }
             if self.pending_search.is_some_and(|deadline| Instant::now() >= deadline) {
                 if self.query != self.last_submitted_query {
@@ -236,10 +250,12 @@ impl eframe::App for RustSearchApp {
                         });
                         self.sort_dirty = false;
                         }
-                        for entry in &self.results {
+                        for (row_index, entry) in self.results.iter().enumerate() {
                             let root = self.volume_roots.get(&entry.volume_id).cloned().unwrap_or_default();
                             let full_path = format!("{}\\{}", root.trim_end_matches('\\'), entry.path);
-                            let name_response = ui.add_sized([name_width, 26.0], egui::Label::new(egui::RichText::new(&entry.name).size(15.0)).truncate().sense(egui::Sense::click())).on_hover_text(format!("{}\nFRN: {:X}", full_path, entry.file_reference_number));
+                            let selected = row_index == self.selected_result;
+                            let name_response = ui.add_sized([name_width, 26.0], egui::Label::new(highlighted_name(&entry.name, &self.query, selected)).truncate().sense(egui::Sense::click())).on_hover_text(format!("{}\nFRN: {:X}", full_path, entry.file_reference_number));
+                            if name_response.clicked() { self.selected_result = row_index; }
                             if name_response.double_clicked() && !root.is_empty() { open_path_async(full_path.clone()); }
                             name_response.context_menu(|ui| {
                                 if ui.button(match self.language { Language::English => "Open", Language::Russian => "Открыть" }).clicked() {
@@ -302,6 +318,13 @@ impl eframe::App for RustSearchApp {
         }
         ctx.request_repaint_after(Duration::from_millis(250));
     }
+}
+
+fn highlighted_name(name: &str, query: &str, selected: bool) -> egui::RichText {
+    let mut text = egui::RichText::new(if selected { format!("▶ {name}") } else { format!("  {name}") }).size(15.0);
+    if selected { text = text.background_color(egui::Color32::from_rgb(45, 85, 125)).color(egui::Color32::WHITE); }
+    else if !query.trim().is_empty() && name.to_lowercase().contains(&query.to_lowercase()) { text = text.color(egui::Color32::from_rgb(100, 190, 255)); }
+    text
 }
 
 fn format_size(bytes: u64) -> String {
@@ -610,6 +633,7 @@ fn main() -> eframe::Result<()> {
     let search_index = Arc::clone(&index);
     let search_events = event_tx.clone();
     let search_worker = thread::spawn(move || {
+        let mut metadata_cache: HashMap<(u64, u128), FileDetails> = HashMap::new();
         while !search_shutdown.load(Ordering::Acquire) {
             let command = match command_rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(command) => command,
@@ -626,12 +650,16 @@ fn main() -> eframe::Result<()> {
                             let mut details = HashMap::new();
                             for entry in &results {
                                 if search_shutdown.load(Ordering::Acquire) { break; }
+                                let key = (entry.volume_id, entry.file_reference_number);
+                                if let Some(cached) = metadata_cache.get(&key) { details.insert(key, cached.clone()); continue; }
                                 let drive = (entry.volume_id & 255) as u8 as char;
                                 if !drive.is_ascii_alphabetic() { continue; }
                                 let path = format!("{}:\\{}", drive, entry.path);
                                 if let Ok(meta) = std::fs::metadata(path) {
                                     let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|t| format_utc(t.as_secs()));
-                                    details.insert((entry.volume_id, entry.file_reference_number), FileDetails { size: if meta.is_file() { Some(meta.len()) } else { None }, modified });
+                                    let detail = FileDetails { size: if meta.is_file() { Some(meta.len()) } else { None }, modified };
+                                    metadata_cache.insert(key, detail.clone());
+                                    details.insert(key, detail);
                                 }
                             }
                             let _ = search_events.send(UiEvent::Metadata(query, details));
