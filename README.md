@@ -21,7 +21,7 @@ RustSearch is an open-source Rust desktop application aiming for instant filenam
 - Case-insensitive filename-prefix search through an on-disk B-tree range.
 - `name:` prefix, `contains:` filename-substring, and `path:` substring query modes. Filename substring lookup uses an on-disk trigram posting table; path lookup remains a bounded-memory scan with lazy parent-FRN resolution.
 - GUI search results connected to the live index, with asynchronous queries, resolved relative paths, drive-letter labels, Explorer open/select actions, and result context menus for copying names and paths.
-- Background MFT indexing and periodic USN Journal replay, separate from the GUI thread.
+- Background MFT indexing and native blocking USN Journal change waits, separate from the GUI thread.
 - Debounced GUI search, bounded one-slot command queue, and asynchronous result delivery to avoid accumulating stale queries.
 - Bounded two-thread Rayon pool and short pauses between MFT pages.
 
