@@ -29,6 +29,10 @@ enum Language { English, Russian }
 
 struct RustSearchApp {
     query: String,
+    name_fraction: f32,
+    dark_theme: bool,
+    sort_column: u8,
+    sort_descending: bool,
     results: Vec<IndexedEntry>,
     status: String,
     progress: HashMap<String, (u64, bool)>,
@@ -47,6 +51,10 @@ impl RustSearchApp {
     fn new(command_tx: mpsc::SyncSender<WorkerCommand>, event_rx: mpsc::Receiver<UiEvent>, tray_available: bool, shutdown: Arc<AtomicBool>) -> Self {
         Self {
             query: String::new(),
+            name_fraction: 0.27,
+            dark_theme: true,
+            sort_column: 0,
+            sort_descending: false,
             results: Vec::new(),
             status: "Opening local index…".into(),
             progress: HashMap::new(),
@@ -100,6 +108,10 @@ impl eframe::App for RustSearchApp {
             ui.add_space(18.0);
             ui.horizontal(|ui| {
                 ui.heading("RustSearch");
+                if ui.button(if self.dark_theme { "☀" } else { "☾" }).clicked() {
+                    self.dark_theme = !self.dark_theme;
+                    ctx.set_visuals(if self.dark_theme { egui::Visuals::dark() } else { egui::Visuals::light() });
+                }
                 if ui.small_button(match self.language { Language::English => "RU", Language::Russian => "EN" }).clicked() { self.language = match self.language { Language::English => Language::Russian, Language::Russian => Language::English }; save_language(self.language); }
                 ui.label(egui::RichText::new("0.1.0 DEV")
                     .small().color(egui::Color32::from_rgb(100, 170, 230)));
@@ -179,16 +191,26 @@ impl eframe::App for RustSearchApp {
                     ui.label(match self.language { Language::English => "No matching files found.", Language::Russian => "Совпадений не найдено." });
                 });
             } else {
+                ui.horizontal(|ui| {
+                    ui.label(match self.language { Language::English => "Name column width", Language::Russian => "Ширина столбца имени" });
+                    ui.add(egui::Slider::new(&mut self.name_fraction, 0.18..=0.55).show_value(false));
+                });
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     let width = ui.available_width();
-                    let name_width = (width * 0.27).max(130.0);
+                    let name_width = (width * self.name_fraction).max(130.0);
                     let path_width = (width - name_width - 155.0).max(150.0);
                     egui::Grid::new("search_results").striped(true).spacing([12.0, 7.0]).show(ui, |ui| {
-                        ui.strong(match self.language { Language::English => "Name", Language::Russian => "Имя" });
-                        ui.strong(match self.language { Language::English => "Path", Language::Russian => "Путь" });
-                        ui.strong(match self.language { Language::English => "Volume", Language::Russian => "Том" });
+                        if ui.button(match self.language { Language::English => "Name", Language::Russian => "Имя" }).clicked() { self.sort_descending = self.sort_column == 0 && !self.sort_descending; self.sort_column = 0; }
+                        if ui.button(match self.language { Language::English => "Path", Language::Russian => "Путь" }).clicked() { self.sort_descending = self.sort_column == 1 && !self.sort_descending; self.sort_column = 1; }
+                        if ui.button(match self.language { Language::English => "Volume", Language::Russian => "Том" }).clicked() { self.sort_descending = self.sort_column == 2 && !self.sort_descending; self.sort_column = 2; }
                                                 ui.strong(match self.language { Language::English => "Open", Language::Russian => "Открыть" });
                         ui.end_row();
+                        let column = self.sort_column;
+                        let descending = self.sort_descending;
+                        self.results.sort_by(|a, b| {
+                            let order = match column { 1 => a.path.cmp(&b.path), 2 => a.volume_id.cmp(&b.volume_id), _ => a.name.cmp(&b.name) };
+                            if descending { order.reverse() } else { order }
+                        });
                         for entry in &self.results {
                             let root = self.volume_roots.get(&entry.volume_id).cloned().unwrap_or_default();
                             let full_path = format!("{}\\{}", root.trim_end_matches('\\'), entry.path);
