@@ -333,6 +333,47 @@ mod tests {
     }
 
     #[test]
+    fn path_query_matches_parent_directory_components() {
+        let path = temp_path();
+        let _ = fs::remove_file(&path);
+        let index = IndexStore::open(&path).unwrap();
+        let directory = UsnRecordV2 {
+            file_reference_number: 2,
+            parent_file_reference_number: 2,
+            usn: 1,
+            timestamp: 0,
+            reason: 0x100,
+            file_attributes: 0x10,
+            file_name: "Users".into(),
+        };
+        let subdirectory = UsnRecordV2 {
+            file_reference_number: 3,
+            parent_file_reference_number: 2,
+            usn: 2,
+            timestamp: 0,
+            reason: 0x100,
+            file_attributes: 0x10,
+            file_name: "Documents".into(),
+        };
+        let file = UsnRecordV2 {
+            file_reference_number: 4,
+            parent_file_reference_number: 3,
+            usn: 3,
+            timestamp: 0,
+            reason: 0x100,
+            file_attributes: 0,
+            file_name: "Report.pdf".into(),
+        };
+        index.apply_usn_page(9, &[directory, subdirectory, file], IndexCheckpoint::default()).unwrap();
+        let results = index.search("path:users\\\\documents", 10).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].name, "Report.pdf");
+        assert_eq!(results[0].path, "Users\\\\Documents\\\\Report.pdf");
+        drop(index);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
     fn delete_removes_primary_and_secondary_rows() {
         let path = temp_path();
         let _ = fs::remove_file(&path);
