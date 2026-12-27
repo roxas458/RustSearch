@@ -12,6 +12,7 @@ use crate::{UsnJournalInfo, UsnRecordV2};
 const ENTRIES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("entries");
 const NAMES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("names");
 const NGRAMS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("ngrams");
+const PATH_COMPONENTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("path_components");
 const CHECKPOINTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("checkpoints");
 const FILE_DELETE: u32 = 0x0000_0200;
 const RENAME_OLD_NAME: u32 = 0x0000_1000;
@@ -63,6 +64,13 @@ impl IndexStore {
         if chars.len() < 3 { return Vec::new(); }
         chars.windows(3).map(|w| w.iter().collect())
             .collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+    }
+
+    fn component_key(component: &str, volume_id: u64, frn: u64) -> Vec<u8> {
+        let mut key = component.to_lowercase().into_bytes();
+        key.push(0);
+        key.extend_from_slice(&Self::key(volume_id, frn));
+        key
     }
 
     fn gram_key(gram: &str, volume_id: u64, frn: u64) -> Vec<u8> {
@@ -119,6 +127,7 @@ impl IndexStore {
             let mut entries = write.open_table(ENTRIES).map_err(db_error)?;
             let mut names = write.open_table(NAMES).map_err(db_error)?;
             let mut ngrams = write.open_table(NGRAMS).map_err(db_error)?;
+            let mut path_components = write.open_table(PATH_COMPONENTS).map_err(db_error)?;
             let mut checkpoints = write.open_table(CHECKPOINTS).map_err(db_error)?;
             for record in records {
                 // Ignore duplicate or out-of-order journal events. The checkpoint
@@ -137,6 +146,8 @@ impl IndexStore {
                     let old_entry = Self::decode(volume_id, record.file_reference_number, old.value())?;
                     let old_name_key = Self::name_key(&old_entry.name, volume_id, record.file_reference_number);
                     names.remove(old_name_key.as_slice()).map_err(db_error)?;
+                    let old_component_key = Self::component_key(&old_entry.name, volume_id, record.file_reference_number);
+                    path_components.remove(old_component_key.as_slice()).map_err(db_error)?;
                     for gram in Self::grams(&old_entry.name) {
                         let gram_key = Self::gram_key(&gram, volume_id, record.file_reference_number);
                         ngrams.remove(gram_key.as_slice()).map_err(db_error)?;
@@ -157,6 +168,8 @@ impl IndexStore {
                 let name_key = Self::name_key(&entry.name, volume_id, entry.file_reference_number);
                 entries.insert(key.as_slice(), encoded.as_slice()).map_err(db_error)?;
                 names.insert(name_key.as_slice(), &[][..]).map_err(db_error)?;
+                let component_key = Self::component_key(&entry.name, volume_id, entry.file_reference_number);
+                path_components.insert(component_key.as_slice(), &[][..]).map_err(db_error)?;
                 for gram in Self::grams(&entry.name) {
                     let gram_key = Self::gram_key(&gram, volume_id, entry.file_reference_number);
                     ngrams.insert(gram_key.as_slice(), &[][..]).map_err(db_error)?;
@@ -198,6 +211,7 @@ impl IndexStore {
             let mut entries = write.open_table(ENTRIES).map_err(db_error)?;
             let mut names = write.open_table(NAMES).map_err(db_error)?;
             let mut ngrams = write.open_table(NGRAMS).map_err(db_error)?;
+            let mut path_components = write.open_table(PATH_COMPONENTS).map_err(db_error)?;
             let mut checkpoints = write.open_table(CHECKPOINTS).map_err(db_error)?;
             let mut lower = volume_id.to_be_bytes().to_vec();
             lower.extend_from_slice(&0u64.to_be_bytes());
@@ -215,6 +229,8 @@ impl IndexStore {
                 let frn = u64::from_be_bytes(entry_key[8..16].try_into().unwrap());
                 if let Some(value) = entries.get(entry_key.as_slice()).map_err(db_error)? {
                     let old = Self::decode(volume_id, frn, value.value())?;
+                    let component_key = Self::component_key(&old.name, volume_id, frn);
+                    path_components.remove(component_key.as_slice()).map_err(db_error)?;
                     for gram in Self::grams(&old.name) {
                         let gram_key = Self::gram_key(&gram, volume_id, frn);
                         ngrams.remove(gram_key.as_slice()).map_err(db_error)?;
@@ -268,6 +284,7 @@ impl IndexStore {
         let read = self.db.begin_read().map_err(db_error)?;
         let names = read.open_table(NAMES).map_err(db_error)?;
         let ngrams = read.open_table(NGRAMS).map_err(db_error)?;
+        let path_components = read.open_table(PATH_COMPONENTS).map_err(db_error)?;
         let entries = read.open_table(ENTRIES).map_err(db_error)?;
         let mut results = Vec::with_capacity(limit.min(256));
 
@@ -299,12 +316,16 @@ impl IndexStore {
                 }
             }
         } else {
-            // Path queries are less frequent. Iterate the on-disk name index
-            // without materializing the catalogue, resolve each candidate's
-            // parent chain, and retain only matches.
-            for item in names.iter().map_err(db_error)? {
-                let (name_key, _) = item.map_err(db_error)?;
-                if let Some(entry) = Self::entry_from_name_key(&entries, name_key.value())? {
+            // Narrow candidates by the final path component, then verify the
+            // complete ordered path using lazily reconstructed parent chains.
+            let component = query.rsplit('\\').next().unwrap_or(&query);
+            let mut component_lower = component.as_bytes().to_vec();
+            component_lower.push(0);
+            let mut component_upper = component_lower.clone();
+            component_upper.push(0xff);
+            for item in path_components.range(component_lower.as_slice()..component_upper.as_slice()).map_err(db_error)? {
+                let (component_key, _) = item.map_err(db_error)?;
+                if let Some(entry) = Self::entry_from_name_key(&entries, component_key.value())? {
                     let matched = if mode == "contains" { entry.name.to_lowercase().contains(&query) } else { entry.path.to_lowercase().contains(&query) };
                     if matched {
                         results.push(entry);
