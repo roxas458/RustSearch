@@ -136,7 +136,7 @@ impl eframe::App for RustSearchApp {
                                     } else {
                                         let _ = Command::new("explorer.exe").arg(format!("/select,{}", full_path)).spawn();
                                     }
-                                    ui.close();
+                                    ui.close_menu();
                                 }
                                 if ui.button("Open containing folder").clicked() {
                                     let folder = std::path::Path::new(&full_path)
@@ -144,15 +144,15 @@ impl eframe::App for RustSearchApp {
                                         .map(std::path::Path::to_path_buf)
                                         .unwrap_or_else(|| std::path::PathBuf::from(&root));
                                     let _ = Command::new("explorer.exe").arg(folder).spawn();
-                                    ui.close();
+                                    ui.close_menu();
                                 }
                                 if ui.button("Copy full path").clicked() {
                                     ui.ctx().copy_text(full_path.clone());
-                                    ui.close();
+                                    ui.close_menu();
                                 }
                                 if ui.button("Copy filename").clicked() {
                                     ui.ctx().copy_text(entry.name.clone());
-                                    ui.close();
+                                    ui.close_menu();
                                 }
                             });
                             ui.label(&entry.path);
