@@ -17,9 +17,9 @@ RustSearch is an open-source Rust desktop application aiming for instant filenam
 - Atomic application of each USN page together with its cursor.
 - Create/update, delete, and paired rename-new-name handling with stale secondary-key removal.
 - Journal ID and lowest-valid-USN checks to detect rollover and request a safe rebuild.
-- Persistent MFT-completion marker so an interrupted first scan is not mistaken for a complete index.
+- Persistent MFT-completion marker and next-FRN cursor so interrupted first scans resume from their last committed page after restart.
 - Case-insensitive prefix search through an on-disk B-tree range rather than loading the full file catalogue into memory.
-- GUI search results connected to the live index, with asynchronous queries and resolved relative paths.
+- GUI search results connected to the live index, with asynchronous queries, resolved relative paths, drive-letter labels, and Explorer open/select actions.
 - Background MFT indexing and periodic USN Journal replay, separate from the GUI thread.
 - Debounced GUI search and asynchronous result delivery.
 - Bounded two-thread Rayon pool and short pauses between MFT pages.
