@@ -111,7 +111,7 @@ impl eframe::App for RustSearchApp {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(&self.status).small().weak());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new(format!("{} results", self.results.len())).small().weak());
+                    ui.label(egui::RichText::new(if self.results.len() == 500 { "500+ results (limit reached)".to_owned() } else { format!("{} results", self.results.len()) }).small().weak());
                 });
             });
             ui.separator();
@@ -134,13 +134,12 @@ impl eframe::App for RustSearchApp {
                         ui.strong("Name");
                         ui.strong("Path");
                         ui.strong("Volume");
-                        ui.strong("File reference");
-                        ui.strong("Open");
+                                                ui.strong("Open");
                         ui.end_row();
                         for entry in &self.results {
                             let root = self.volume_roots.get(&entry.volume_id).cloned().unwrap_or_default();
                             let full_path = format!("{}\\{}", root.trim_end_matches('\\'), entry.path);
-                            let name_response = ui.label(&entry.name);
+                            let name_response = ui.label(&entry.name).on_hover_text(format!("{}\nFRN: {:X}", full_path, entry.file_reference_number));
                             name_response.context_menu(|ui| {
                                 if ui.button("Open").clicked() {
                                     if entry.file_attributes & 0x10 != 0 {
@@ -167,9 +166,8 @@ impl eframe::App for RustSearchApp {
                                     ui.close_menu();
                                 }
                             });
-                            ui.label(&entry.path);
+                            ui.add(egui::Label::new(&entry.path).truncate()).on_hover_text(&full_path);
                             ui.label(if root.is_empty() { format!("{:08X}", entry.volume_id) } else { root.clone() });
-                            ui.label(format!("{:X}", entry.file_reference_number));
                             if ui.small_button("Open").clicked() && !root.is_empty() {
                                 if entry.file_attributes & 0x10 != 0 {
                                     let _ = Command::new("explorer.exe").arg(&full_path).spawn();
@@ -186,7 +184,7 @@ impl eframe::App for RustSearchApp {
             ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                 ui.separator();
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Disk-backed index • Prefix search").small().weak());
+                    ui.label(egui::RichText::new("NTFS • Name, path and substring search").small().weak());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(egui::RichText::new("Windows 10 / 11").small().weak());
                     });
