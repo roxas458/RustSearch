@@ -617,6 +617,8 @@ impl IndexStore {
                 visited.insert(entry.file_reference_number);
                 let mut parent = entry.parent_file_reference_number;
                 while visited.insert(parent) {
+                    if cancelled() { return Err(io::Error::from(io::ErrorKind::Interrupted)); }
+                    if visited.len() > 1024 { break; }
                     let key = Self::key128(volume, parent);
                     let Some(row) = entries.get(key.as_slice()).map_err(db_error)? else { break; };
                     let ancestor = UnifiedEntry::decode(volume, parent, row.value())?;
@@ -671,6 +673,8 @@ impl IndexStore {
                 visited.insert(root);
                 let mut parent = root_entry.parent_file_reference_number;
                 while visited.insert(parent) {
+                    if cancelled() { return Err(io::Error::from(io::ErrorKind::Interrupted)); }
+                    if visited.len() > 1024 { break; }
                     let key = Self::key128(volume, parent);
                     let Some(row) = entries.get(key.as_slice()).map_err(db_error)? else { break; };
                     let ancestor = UnifiedEntry::decode(volume, parent, row.value())?;
@@ -698,6 +702,7 @@ impl IndexStore {
         if mode == 1 && query_grams.len() > 1 {
             let mut best = usize::MAX;
             for gram in query_grams.iter().take(8) {
+                if cancelled() { return Err(io::Error::from(io::ErrorKind::Interrupted)); }
                 let mut low = gram.as_bytes().to_vec();
                 let mut high = low.clone();
                 low.push(0);
@@ -750,6 +755,8 @@ impl IndexStore {
             visited.insert(frn);
             let mut parent = entry.parent_file_reference_number;
             while visited.insert(parent) {
+                    if cancelled() { return Err(io::Error::from(io::ErrorKind::Interrupted)); }
+                    if visited.len() > 1024 { break; }
                 let cache_key = (volume, parent);
                 if !ancestors.contains_key(&cache_key) {
                     if ancestors.len() >= 4096 { ancestors.clear(); }
