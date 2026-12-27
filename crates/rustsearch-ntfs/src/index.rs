@@ -1,120 +1,187 @@
-//! Append-only, compact on-disk metadata index.
+//! Transactional disk-backed index.
 //!
-//! The writer deliberately does not retain the complete index in memory.
-//! Callers can stream MFT/USN records directly into this file and persist
-//! enumeration checkpoints in its fixed-size header.
+//! The redb B-tree keeps authoritative metadata on disk. A compact secondary
+//! name table supports prefix searches without loading the complete catalogue
+//! into RAM. Each USN page is applied atomically with its checkpoint.
 
-use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io;
 use std::path::Path;
-
+use redb::{Database, ReadableTable, TableDefinition};
 use crate::UsnRecordV2;
 
-const MAGIC: &[u8; 8] = b"RUSTIDX\0";
-const VERSION: u32 = 1;
-const HEADER_SIZE: u64 = 40;
-const MAX_NAME_BYTES: usize = u16::MAX as usize;
+const ENTRIES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("entries");
+const NAMES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("names");
+const CHECKPOINTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("checkpoints");
+const FILE_DELETE: u32 = 0x0000_0200;
+const RENAME_OLD_NAME: u32 = 0x0000_1000;
+const RENAME_NEW_NAME: u32 = 0x0000_2000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct IndexCheckpoint {
     pub journal_id: u64,
     pub last_usn: i64,
     pub next_file_reference_number: u64,
 }
 
-pub struct IndexWriter {
-    file: File,
-    checkpoint: IndexCheckpoint,
-    records_written: u64,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedEntry {
+    pub volume_id: u64,
+    pub file_reference_number: u64,
+    pub parent_file_reference_number: u64,
+    pub usn: i64,
+    pub reason: u32,
+    pub file_attributes: u32,
+    pub name: String,
 }
 
-impl IndexWriter {
-    pub fn create(path: impl AsRef<Path>, journal_id: u64) -> io::Result<Self> {
-        let mut file = OpenOptions::new().create_new(true).read(true).write(true).open(path)?;
-        file.write_all(MAGIC)?;
-        file.write_all(&VERSION.to_le_bytes())?;
-        file.write_all(&0u32.to_le_bytes())?;
-        file.write_all(&journal_id.to_le_bytes())?;
-        file.write_all(&0i64.to_le_bytes())?;
-        file.write_all(&0u64.to_le_bytes())?;
-        file.flush()?;
+pub struct IndexStore { db: Database }
 
-        Ok(Self {
-            file,
-            checkpoint: IndexCheckpoint {
-                journal_id,
-                last_usn: 0,
-                next_file_reference_number: 0,
-            },
-            records_written: 0,
-        })
-    }
-
+impl IndexStore {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
-        let mut file = OpenOptions::new().read(true).write(true).open(path)?;
-        let mut header = [0u8; HEADER_SIZE as usize];
-        file.read_exact(&mut header)?;
-        if &header[0..8] != MAGIC {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid RustSearch index signature"));
+        Ok(Self { db: Database::create(path).map_err(db_error)? })
+    }
+
+    fn key(volume_id: u64, frn: u64) -> [u8; 16] {
+        let mut key = [0u8; 16];
+        key[..8].copy_from_slice(&volume_id.to_be_bytes());
+        key[8..].copy_from_slice(&frn.to_be_bytes());
+        key
+    }
+
+    fn name_key(name: &str, volume_id: u64, frn: u64) -> Vec<u8> {
+        let mut key = name.to_lowercase().into_bytes();
+        key.push(0);
+        key.extend_from_slice(&Self::key(volume_id, frn));
+        key
+    }
+
+    fn encode(entry: &IndexedEntry) -> io::Result<Vec<u8>> {
+        let name = entry.name.as_bytes();
+        let name_len = u32::try_from(name.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "filename too long"))?;
+        let mut bytes = Vec::with_capacity(28 + name.len());
+        bytes.extend_from_slice(&entry.parent_file_reference_number.to_le_bytes());
+        bytes.extend_from_slice(&entry.usn.to_le_bytes());
+        bytes.extend_from_slice(&entry.reason.to_le_bytes());
+        bytes.extend_from_slice(&entry.file_attributes.to_le_bytes());
+        bytes.extend_from_slice(&name_len.to_le_bytes());
+        bytes.extend_from_slice(name);
+        Ok(bytes)
+    }
+
+    fn decode(volume_id: u64, frn: u64, bytes: &[u8]) -> io::Result<IndexedEntry> {
+        if bytes.len() < 28 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated index entry"));
         }
-        let version = u32::from_le_bytes(header[8..12].try_into().expect("fixed header range"));
-        if version != VERSION {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported RustSearch index version"));
+        let parent_file_reference_number = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+        let usn = i64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        let reason = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+        let file_attributes = u32::from_le_bytes(bytes[20..24].try_into().unwrap());
+        let name_len = u32::from_le_bytes(bytes[24..28].try_into().unwrap()) as usize;
+        if name_len != bytes.len() - 28 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid filename length"));
         }
-        let checkpoint = IndexCheckpoint {
-            journal_id: u64::from_le_bytes(header[16..24].try_into().expect("fixed header range")),
-            last_usn: i64::from_le_bytes(header[24..32].try_into().expect("fixed header range")),
-            next_file_reference_number: u64::from_le_bytes(header[32..40].try_into().expect("fixed header range")),
+        let name = String::from_utf8(bytes[28..].to_vec())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 filename"))?;
+        Ok(IndexedEntry { volume_id, file_reference_number: frn,
+            parent_file_reference_number, usn, reason, file_attributes, name })
+    }
+
+    /// Atomically apply changes and persist the cursor. FRNs are volume-scoped.
+    pub fn apply_usn_page(&self, volume_id: u64, records: &[UsnRecordV2],
+        checkpoint: IndexCheckpoint) -> io::Result<()> {
+        let write = self.db.begin_write().map_err(db_error)?;
+        {
+            let mut entries = write.open_table(ENTRIES).map_err(db_error)?;
+            let mut names = write.open_table(NAMES).map_err(db_error)?;
+            let mut checkpoints = write.open_table(CHECKPOINTS).map_err(db_error)?;
+            for record in records {
+                // Keep the old row until the paired NEW_NAME record arrives.
+                if record.reason & RENAME_OLD_NAME != 0
+                    && record.reason & RENAME_NEW_NAME == 0
+                    && record.reason & FILE_DELETE == 0 { continue; }
+
+                let key = Self::key(volume_id, record.file_reference_number);
+                if let Some(old) = entries.get(key.as_slice()).map_err(db_error)? {
+                    let old_entry = Self::decode(volume_id, record.file_reference_number, old.value())?;
+                    let old_name_key = Self::name_key(&old_entry.name, volume_id, record.file_reference_number);
+                    names.remove(old_name_key.as_slice()).map_err(db_error)?;
+                }
+                if record.reason & FILE_DELETE != 0 {
+                    entries.remove(key.as_slice()).map_err(db_error)?;
+                    continue;
+                }
+
+                let entry = IndexedEntry {
+                    volume_id, file_reference_number: record.file_reference_number,
+                    parent_file_reference_number: record.parent_file_reference_number,
+                    usn: record.usn, reason: record.reason,
+                    file_attributes: record.file_attributes, name: record.file_name.clone(),
+                };
+                let encoded = Self::encode(&entry)?;
+                let name_key = Self::name_key(&entry.name, volume_id, entry.file_reference_number);
+                entries.insert(key.as_slice(), encoded.as_slice()).map_err(db_error)?;
+                names.insert(name_key.as_slice(), &[][..]).map_err(db_error)?;
+            }
+            let mut bytes = Vec::with_capacity(24);
+            bytes.extend_from_slice(&checkpoint.journal_id.to_le_bytes());
+            bytes.extend_from_slice(&checkpoint.last_usn.to_le_bytes());
+            bytes.extend_from_slice(&checkpoint.next_file_reference_number.to_le_bytes());
+            checkpoints.insert(volume_id.to_be_bytes().as_slice(), bytes.as_slice()).map_err(db_error)?;
+        }
+        write.commit().map_err(db_error)?;
+        Ok(())
+    }
+
+    pub fn checkpoint(&self, volume_id: u64) -> io::Result<Option<IndexCheckpoint>> {
+        let read = self.db.begin_read().map_err(db_error)?;
+        let table = read.open_table(CHECKPOINTS).map_err(db_error)?;
+        let Some(value) = table.get(volume_id.to_be_bytes().as_slice()).map_err(db_error)? else {
+            return Ok(None);
         };
-        file.seek(SeekFrom::End(0))?;
-
-        Ok(Self { file, checkpoint, records_written: 0 })
-    }
-
-    pub fn append(&mut self, record: &UsnRecordV2) -> io::Result<()> {
-        let name: Vec<u16> = record.file_name.encode_utf16().collect();
-        let name_bytes = name.len().checked_mul(2)
-            .filter(|length| *length <= MAX_NAME_BYTES)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "filename is too long for index format"))?;
-        let record_len = 4usize + 8 + 8 + 8 + 8 + 4 + 4 + 2 + name_bytes;
-        let record_len_u32 = u32::try_from(record_len)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "index record is too large"))?;
-
-        self.file.write_all(&record_len_u32.to_le_bytes())?;
-        self.file.write_all(&record.file_reference_number.to_le_bytes())?;
-        self.file.write_all(&record.parent_file_reference_number.to_le_bytes())?;
-        self.file.write_all(&record.usn.to_le_bytes())?;
-        self.file.write_all(&record.timestamp.to_le_bytes())?;
-        self.file.write_all(&record.reason.to_le_bytes())?;
-        self.file.write_all(&record.file_attributes.to_le_bytes())?;
-        self.file.write_all(&(name_bytes as u16).to_le_bytes())?;
-        for unit in name {
-            self.file.write_all(&unit.to_le_bytes())?;
+        let bytes = value.value();
+        if bytes.len() != 24 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid checkpoint"));
         }
-        self.records_written = self.records_written.saturating_add(1);
-        Ok(())
+        Ok(Some(IndexCheckpoint {
+            journal_id: u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
+            last_usn: i64::from_le_bytes(bytes[8..16].try_into().unwrap()),
+            next_file_reference_number: u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
+        }))
     }
 
-    /// Update the resumable MFT/USN cursor in the fixed-size index header.
-    pub fn set_checkpoint(&mut self, checkpoint: IndexCheckpoint) -> io::Result<()> {
-        let end = self.file.seek(SeekFrom::End(0))?;
-        self.file.seek(SeekFrom::Start(16))?;
-        self.file.write_all(&checkpoint.journal_id.to_le_bytes())?;
-        self.file.write_all(&checkpoint.last_usn.to_le_bytes())?;
-        self.file.write_all(&checkpoint.next_file_reference_number.to_le_bytes())?;
-        self.file.seek(SeekFrom::Start(end))?;
-        self.checkpoint = checkpoint;
-        Ok(())
-    }
+    /// Prefix lookup traverses only the matching range in the on-disk B-tree.
+    pub fn search(&self, query: &str, limit: usize) -> io::Result<Vec<IndexedEntry>> {
+        let prefix = query.trim().to_lowercase();
+        if prefix.is_empty() || limit == 0 { return Ok(Vec::new()); }
+        let mut lower = prefix.as_bytes().to_vec();
+        lower.push(0);
+        let mut upper = prefix.as_bytes().to_vec();
+        upper.push(0xff);
 
-    pub fn checkpoint(&self) -> IndexCheckpoint { self.checkpoint }
-    pub fn records_written(&self) -> u64 { self.records_written }
-
-    /// Flush userspace buffers and request that the OS commit file data.
-    pub fn sync(&mut self) -> io::Result<()> {
-        self.file.flush()?;
-        self.file.sync_data()
+        let read = self.db.begin_read().map_err(db_error)?;
+        let names = read.open_table(NAMES).map_err(db_error)?;
+        let entries = read.open_table(ENTRIES).map_err(db_error)?;
+        let mut results = Vec::with_capacity(limit.min(256));
+        for item in names.range(lower.as_slice()..upper.as_slice()).map_err(db_error)? {
+            let (name_key, _) = item.map_err(db_error)?;
+            let key = name_key.value();
+            if key.len() < 17 { continue; }
+            let split = key.len() - 16;
+            let volume_id = u64::from_be_bytes(key[split..split + 8].try_into().unwrap());
+            let frn = u64::from_be_bytes(key[split + 8..].try_into().unwrap());
+            let entry_key = Self::key(volume_id, frn);
+            if let Some(value) = entries.get(entry_key.as_slice()).map_err(db_error)? {
+                results.push(Self::decode(volume_id, frn, value.value())?);
+                if results.len() >= limit { break; }
+            }
+        }
+        Ok(results)
     }
+}
+
+fn db_error(error: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::Other, error.to_string())
 }
 
 #[cfg(test)]
@@ -123,43 +190,48 @@ mod tests {
     use std::fs;
 
     fn temp_path() -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("rustsearch-index-{}.bin", std::process::id()))
+        std::env::temp_dir().join(format!("rustsearch-redb-{}.db", std::process::id()))
     }
 
     #[test]
-    fn writes_and_reopens_checkpointed_index() {
+    fn updates_are_persistent_and_deduplicated() {
         let path = temp_path();
         let _ = fs::remove_file(&path);
-        let mut index = IndexWriter::create(&path, 77).unwrap();
-        index.set_checkpoint(IndexCheckpoint {
-            journal_id: 77,
-            last_usn: 1234,
-            next_file_reference_number: 5678,
-        }).unwrap();
-        index.append(&UsnRecordV2 {
-            file_reference_number: 1,
-            parent_file_reference_number: 5,
-            usn: 1234,
-            timestamp: 0,
-            reason: 1,
-            file_attributes: 0x80,
-            file_name: "Тест.txt".into(),
-        }).unwrap();
-        index.sync().unwrap();
-        drop(index);
-
-        let reopened = IndexWriter::open(&path).unwrap();
-        assert_eq!(reopened.checkpoint().last_usn, 1234);
-        assert_eq!(reopened.checkpoint().next_file_reference_number, 5678);
+        {
+            let index = IndexStore::open(&path).unwrap();
+            let record = UsnRecordV2 { file_reference_number: 10,
+                parent_file_reference_number: 2, usn: 100, timestamp: 0,
+                reason: 0x100, file_attributes: 0x80, file_name: "Report.txt".into() };
+            index.apply_usn_page(7, &[record.clone()], IndexCheckpoint {
+                journal_id: 44, last_usn: 100, next_file_reference_number: 0 }).unwrap();
+            let renamed = UsnRecordV2 { usn: 101, reason: RENAME_NEW_NAME,
+                file_name: "Renamed.txt".into(), ..record };
+            index.apply_usn_page(7, &[renamed], IndexCheckpoint {
+                journal_id: 44, last_usn: 101, next_file_reference_number: 0 }).unwrap();
+            assert!(index.search("report", 10).unwrap().is_empty());
+            assert_eq!(index.search("renamed", 10).unwrap().len(), 1);
+            assert_eq!(index.checkpoint(7).unwrap().unwrap().last_usn, 101);
+        }
+        {
+            let reopened = IndexStore::open(&path).unwrap();
+            assert_eq!(reopened.search("renamed", 10).unwrap().len(), 1);
+        }
         let _ = fs::remove_file(path);
     }
 
     #[test]
-    fn rejects_invalid_index_signature() {
+    fn delete_removes_primary_and_secondary_rows() {
         let path = temp_path();
         let _ = fs::remove_file(&path);
-        fs::write(&path, b"not-index").unwrap();
-        assert!(IndexWriter::open(&path).is_err());
+        let index = IndexStore::open(&path).unwrap();
+        let record = UsnRecordV2 { file_reference_number: 99,
+            parent_file_reference_number: 2, usn: 1, timestamp: 0,
+            reason: 0x100, file_attributes: 0, file_name: "remove-me.txt".into() };
+        index.apply_usn_page(1, &[record.clone()], IndexCheckpoint::default()).unwrap();
+        let deleted = UsnRecordV2 { reason: FILE_DELETE, usn: 2, ..record };
+        index.apply_usn_page(1, &[deleted], IndexCheckpoint::default()).unwrap();
+        assert!(index.search("remove", 5).unwrap().is_empty());
+        drop(index);
         let _ = fs::remove_file(path);
     }
 }
