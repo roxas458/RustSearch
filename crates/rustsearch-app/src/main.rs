@@ -430,7 +430,8 @@ fn split_query_filters(query: &str) -> (String, QueryFilters) {
     (terms.join(" "), filters)
 }
 
-fn matches_query_filters(entry: &IndexedEntry, roots: &HashMap<u64, String>, filters: &QueryFilters) -> bool {
+fn matches_query_filters(entry: &rustsearch_ntfs::UnifiedEntry, roots: &HashMap<u64, String>, filters: &QueryFilters) -> bool {
+    if !roots.contains_key(&entry.volume_id) { return false; }
     if let Some(want_directory) = filters.kind {
         if (entry.file_attributes & 0x10 != 0) != want_directory { return false; }
     }
@@ -451,7 +452,8 @@ fn file_kind_key(entry: &IndexedEntry) -> String {
 }
 
 fn highlighted_name(name: &str, query: &str, selected: bool, color: egui::Color32) -> egui::text::LayoutJob {
-    let query = query.trim();
+    let (base_query, _) = split_query_filters(query);
+    let query = base_query.trim();
     let needle = query.strip_prefix("name:").or_else(|| query.strip_prefix("contains:")).unwrap_or(query).to_lowercase();
     let mut folded = String::new();
     let mut spans = Vec::new();
@@ -934,13 +936,12 @@ fn main() -> eframe::Result<()> {
                 WorkerCommand::Search(id, query, roots) => {
                     if search_generation.load(Ordering::Acquire) != id { continue; }
                     let (base_query, filters) = split_query_filters(&query);
-                    let result = search_index.search_cancellable(&base_query, 500, || {
+                    let result = search_index.search_filtered(&base_query, 500, || {
                         search_shutdown.load(Ordering::Acquire) || search_generation.load(Ordering::Acquire) != id
-                    });
+                    }, |entry| matches_query_filters(entry, &roots, &filters));
                     if search_generation.load(Ordering::Acquire) != id { continue; }
                     match result {
-                        Ok(mut results) => {
-                            results.retain(|entry| matches_query_filters(entry, &roots, &filters));
+                        Ok(results) => {
                             let _ = search_events.send(UiEvent::SearchResults(id, results.clone()));
                             let (lock, wake) = &*search_metadata;
                             if let Ok(mut pending) = lock.lock() { *pending = Some((id, results, roots)); wake.notify_one(); }
