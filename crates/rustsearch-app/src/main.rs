@@ -6,7 +6,7 @@ use rustsearch_ntfs::{
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -453,7 +453,7 @@ fn main() -> eframe::Result<()> {
     let indexing_events = event_tx.clone();
     thread::spawn(move || run_indexing(indexing_index, indexing_events));
 
-    let event_context = egui::Context::default();
+    let event_context = Arc::new(Mutex::new(None::<egui::Context>));
     #[cfg(windows)]
     let _tray_icon = {
         use tray_icon::{menu::{Menu, MenuItem, MenuEvent}, Icon, TrayIconBuilder};
@@ -465,11 +465,11 @@ fn main() -> eframe::Result<()> {
         let show_id = show.id().clone();
         let exit_id = exit.id().clone();
         let tray_events = event_tx.clone();
-        let repaint = event_context.clone();
+        let repaint = Arc::clone(&event_context);
         MenuEvent::set_event_handler(Some(move |event| {
             if event.id == show_id { let _ = tray_events.send(UiEvent::TrayShow); }
             if event.id == exit_id { let _ = tray_events.send(UiEvent::TrayExit); }
-            repaint.request_repaint();
+            if let Ok(context) = repaint.lock() { if let Some(context) = context.as_ref() { context.request_repaint(); } }
         }));
         let mut rgba = vec![0u8; 16 * 16 * 4];
         for y in 0..16 { for x in 0..16 {
@@ -497,6 +497,9 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "RustSearch",
         options,
-        Box::new(move |_creation_context| Ok(Box::new(RustSearchApp::new(command_tx, event_rx)))),
+        Box::new(move |creation_context| {
+            if let Ok(mut context) = event_context.lock() { *context = Some(creation_context.egui_ctx.clone()); }
+            Ok(Box::new(RustSearchApp::new(command_tx, event_rx)))
+        }),
     )
 }
