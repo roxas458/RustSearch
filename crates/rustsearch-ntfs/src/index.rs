@@ -643,15 +643,26 @@ impl IndexStore {
                 components[1..components.len()-1].iter().copied()
                     .filter(|c| !c.is_empty() && *c != ".")
                     .max_by_key(|c| c.len())
+            } else if components.len() == 2 && components[0].chars().count() >= 3 && !components[0].contains(':') {
+                Some(components[0])
             } else { None }
         } else { None };
         if let Some(anchor) = path_anchor {
-            let mut low = anchor.as_bytes().to_vec();
+            let partial = needle.split('\\').count() == 2;
+            let anchor_grams = Self::grams(anchor);
+            let gram_table = read.open_table(MIGRATED_GRAMS).map_err(db_error)?;
+            let indexed_anchor = if partial { anchor_grams.first().map(String::as_str).unwrap_or(anchor) } else { anchor };
+            let mut low = indexed_anchor.as_bytes().to_vec();
             let mut high = low.clone();
             low.push(0);
             high.push(1);
             let mut seen = std::collections::HashSet::new();
-            for item in names.range(low.as_slice()..high.as_slice()).map_err(db_error)? {
+            let candidates = if partial {
+                gram_table.range(low.as_slice()..high.as_slice()).map_err(db_error)?
+            } else {
+                names.range(low.as_slice()..high.as_slice()).map_err(db_error)?
+            };
+            for item in candidates {
                 let (posting, _) = item.map_err(db_error)?;
                 let p = posting.value();
                 if p.len() < 25 { return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid name posting")); }
@@ -660,7 +671,7 @@ impl IndexStore {
                 let root = u128::from_be_bytes(key[8..].try_into().unwrap());
                 let Some(row) = entries.get(key).map_err(db_error)? else { continue; };
                 let root_entry = UnifiedEntry::decode(volume, root, row.value())?;
-                if root_entry.file_attributes & 0x10 == 0 { continue; }
+                if root_entry.file_attributes & 0x10 == 0 || (partial && !root_entry.name.to_lowercase().ends_with(anchor)) { continue; }
                 let mut prefix = vec![root_entry.name];
                 let mut visited = std::collections::HashSet::new();
                 visited.insert(root);
