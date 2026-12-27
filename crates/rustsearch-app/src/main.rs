@@ -512,7 +512,7 @@ fn main() -> eframe::Result<()> {
         let exit_id = exit.id().clone();
         let tray_events = event_tx.clone();
         let repaint = Arc::clone(&event_context);
-        MenuEvent::set_event_handler(Some(move |event| {
+        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
             if event.id == show_id { let _ = tray_events.send(UiEvent::TrayShow); }
             if event.id == exit_id { let _ = tray_events.send(UiEvent::TrayExit); }
             if let Ok(context) = repaint.lock() { if let Some(context) = context.as_ref() { context.request_repaint(); } }
