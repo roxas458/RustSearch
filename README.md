@@ -38,7 +38,7 @@ RustSearch is an open-source Rust desktop application aiming for instant filenam
 - Access to raw NTFS volume metadata may require running with suitable Windows permissions.
 - Live synchronization uses blocking `FSCTL_READ_USN_JOURNAL` requests with a one-second timeout and `bytes_to_wait_for`, rotating across mounted volumes without fixed-interval filesystem polling.
 - Parent-directory rename correctness relies on lazy FRN path reconstruction; descendant path postings are not yet fully denormalized.
-- V3 and V4 writes are atomic per submitted batch, but the live V2 pipeline still writes per USN page. Transaction-size tuning, million-entry benchmarks, and RAM profiling have not yet been performed.
+- V3 and V4 writes are atomic per submitted batch, but the live V2 pipeline still writes per USN page. An opt-in ignored stress test now generates one million synthetic V3 records in 10,000-record batches; it has not been run. RAM profiling and comparative performance measurements remain outstanding.
 - No performance claims are made until manual Windows measurements are completed.
 
 ## Architecture
