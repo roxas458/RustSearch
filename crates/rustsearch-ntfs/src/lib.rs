@@ -111,6 +111,7 @@ mod index;
 pub use windows::{
     discover_volumes,
     enumerate_mft,
+    enumerate_mft_page,
     query_journal,
     read_journal_page,
     EnumerationCheckpoint,
