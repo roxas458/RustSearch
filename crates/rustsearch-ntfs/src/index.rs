@@ -373,7 +373,7 @@ impl IndexStore {
                 }
                 let old = entries.get(key.as_slice()).map_err(db_error)?
                     .map(|v| UnifiedEntry::decode(entry.volume_id, entry.file_reference_number, v.value())).transpose()?;
-                if old.as_ref().is_some_and(|v| v.usn >= entry.usn) { continue; }
+                if old.as_ref().is_some_and(|v| v.usn > entry.usn || (v.usn == entry.usn && entry.reason & FILE_DELETE == 0)) { continue; }
                 if entry.reason & RENAME_OLD_NAME != 0 && entry.reason & (RENAME_NEW_NAME | FILE_DELETE) == 0 { continue; }
                 let posting = |name: &str| {
                     let mut p = name.to_lowercase().into_bytes();
@@ -387,7 +387,7 @@ impl IndexStore {
                     p
                 };
                 let deleting = entry.reason & FILE_DELETE != 0;
-                let name_changed = old.as_ref().is_none_or(|v| v.name.to_lowercase() != entry.name.to_lowercase());
+                let name_changed = old.as_ref().is_none_or(|v| v.name != entry.name && v.name.to_lowercase() != entry.name.to_lowercase());
                 let parent_changed = old.as_ref().is_none_or(|v| v.parent_file_reference_number != entry.parent_file_reference_number);
                 if let Some(old) = old.as_ref() {
                     if deleting || name_changed {
