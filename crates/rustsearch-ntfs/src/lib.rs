@@ -106,6 +106,7 @@ mod tests {
 
 
 mod windows;
+mod index;
 
 pub use windows::{
     discover_volumes,
@@ -118,3 +119,5 @@ pub use windows::{
     NtfsVolume,
     UsnJournalInfo,
 };
+
+pub use index::{IndexCheckpoint, IndexWriter};
