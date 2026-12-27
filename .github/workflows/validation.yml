@@ -15,3 +15,9 @@ jobs:
         run: cargo test --workspace
       - name: Build release
         run: cargo build --workspace --release
+      - name: Upload Windows executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: RustSearch-0.1.0-Windows-x64
+          path: target/release/rustsearch.exe
+          if-no-files-found: error
