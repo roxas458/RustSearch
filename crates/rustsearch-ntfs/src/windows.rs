@@ -6,10 +6,8 @@
 //! in memory.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use rayon::prelude::*;
 use thiserror::Error;
 
-const USN_RECORD_V2_HEADER_SIZE: usize = 60;
 const FSCTL_ENUM_USN_DATA: u32 = 0x0009_00B3;
 const FSCTL_QUERY_USN_JOURNAL: u32 = 0x0009_00F4;
 const FSCTL_READ_USN_JOURNAL: u32 = 0x0009_00BB;
@@ -350,7 +348,7 @@ mod win {
     pub fn enumerate_mft_page(
         volume: &NtfsVolume,
         checkpoint: EnumerationCheckpoint,
-    ) -> Result<(Vec<crate::UsnRecordV2>, EnumerationCheckpoint, bool), NtfsError> {
+    ) -> Result<(MixedJournalPage, EnumerationCheckpoint, bool), NtfsError> {
         let handle = open_volume(volume)?;
         let request = MftEnumDataV0 {
             start_file_reference_number: checkpoint.next_file_reference_number,
@@ -366,7 +364,7 @@ mod win {
             &mut buffer,
         )?;
         if returned == 0 {
-            return Ok((Vec::new(), checkpoint, true));
+            return Ok((MixedJournalPage::default(), checkpoint, true));
         }
         if returned < 8 {
             return Err(NtfsError::MalformedBuffer);
@@ -377,31 +375,8 @@ mod win {
             return Err(NtfsError::MalformedBuffer);
         }
 
-        let mut raw_records = Vec::new();
-        let mut offset = 8usize;
-        while offset < returned {
-            if returned - offset < 4 { break; }
-            let length = u32::from_le_bytes(
-                buffer[offset..offset + 4].try_into().map_err(|_| NtfsError::MalformedBuffer)?
-            ) as usize;
-            if length < 8 || length > returned - offset { break; }
-            raw_records.push(&buffer[offset..offset + length]);
-            offset += length;
-        }
-
-        // Parse a single bounded page in parallel; the 1 MiB page buffer caps
-        // temporary memory regardless of total volume size.
-        let records: Vec<crate::UsnRecordV2> = raw_records
-            .into_par_iter()
-            .filter_map(|record| {
-                if record.len() < USN_RECORD_V2_HEADER_SIZE
-                    || u16::from_le_bytes([record[4], record[5]]) != 2
-                {
-                    return None;
-                }
-                crate::parse_usn_record_v2(record).ok()
-            })
-            .collect();
+        let (_, records) = parse_mixed_page(buffer.get(..returned).ok_or(NtfsError::MalformedBuffer)?, 0)?;
+        if !records.v4.is_empty() { return Err(NtfsError::MalformedBuffer); }
 
         let next = EnumerationCheckpoint {
             next_file_reference_number: next_frn,
@@ -509,7 +484,7 @@ mod win {
             start_usn,
             reason_mask,
             return_only_on_close: 0,
-            timeout: timeout_ms,
+            timeout: timeout_ms.saturating_add(999) / 1000,
             bytes_to_wait_for: 1,
             journal_id: journal.journal_id,
         };
@@ -586,7 +561,7 @@ where
 pub fn enumerate_mft_page(
     _volume: &NtfsVolume,
     checkpoint: EnumerationCheckpoint,
-) -> Result<(Vec<crate::UsnRecordV2>, EnumerationCheckpoint, bool), NtfsError> {
+) -> Result<(MixedJournalPage, EnumerationCheckpoint, bool), NtfsError> {
     Err(NtfsError::UnsupportedPlatform)
 }
 
