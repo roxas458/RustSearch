@@ -17,6 +17,7 @@ const CHECKPOINTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("checkpo
 pub type FileReferenceNumber = u128;
 const SCHEMA: TableDefinition<&str, u64> = TableDefinition::new("schema_metadata");
 const MIGRATED: TableDefinition<&[u8], &[u8]> = TableDefinition::new("unified_entries_v1");
+const MIGRATED_GRAMS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("unified_grams_v1");
 const MIGRATED_NAMES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("unified_names_v1");
 const ENTRIES_128: TableDefinition<&[u8], &[u8]> = TableDefinition::new("entries_128");
 const EXTENTS_128: TableDefinition<&[u8], &[u8]> = TableDefinition::new("extents_128");
@@ -154,6 +155,7 @@ impl IndexStore {
             let legacy = write.open_table(ENTRIES).map_err(db_error)?;
             let mut target = write.open_table(MIGRATED).map_err(db_error)?;
             let mut names = write.open_table(MIGRATED_NAMES).map_err(db_error)?;
+            let mut grams = write.open_table(MIGRATED_GRAMS).map_err(db_error)?;
             let mut schema = write.open_table(SCHEMA).map_err(db_error)?;
             // A shadow snapshot is prepared only once; it is not the live index.
             if schema.get("legacy_snapshot_version").map_err(db_error)?.is_some() {
@@ -177,6 +179,17 @@ impl IndexStore {
                 posting.push(0);
                 posting.extend_from_slice(&new_key);
                 names.insert(posting.as_slice(), &[][..]).map_err(db_error)?;
+                for gram in Self::grams(&entry.name) {
+                    let mut posting = gram.into_bytes();
+                    posting.push(0);
+                    posting.extend_from_slice(&new_key);
+                    grams.insert(posting.as_slice(), &[][..]).map_err(db_error)?;
+                }
+                let stored = target.get(new_key.as_slice()).map_err(db_error)?
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing migrated row"))?;
+                if stored.value() != row.as_slice() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "migration row mismatch"));
+                }
                 count += 1;
             }
             if target.len().map_err(db_error)? != count || names.len().map_err(db_error)? != count {
@@ -187,6 +200,58 @@ impl IndexStore {
         }
         write.commit().map_err(db_error)?;
         Ok(count)
+    }
+
+    /// Verify the shadow snapshot against the current legacy source.
+    /// A changed source invalidates the snapshot; this does not activate it.
+    pub fn validate_legacy_migration(&self) -> io::Result<u64> {
+        let read = self.db.begin_read().map_err(db_error)?;
+        let schema = read.open_table(SCHEMA).map_err(db_error)?;
+        let expected = schema.get("legacy_snapshot_count").map_err(db_error)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "migration snapshot missing"))?.value();
+        let legacy = read.open_table(ENTRIES).map_err(db_error)?;
+        let target = read.open_table(MIGRATED).map_err(db_error)?;
+        let names = read.open_table(MIGRATED_NAMES).map_err(db_error)?;
+        let grams = read.open_table(MIGRATED_GRAMS).map_err(db_error)?;
+        if legacy.len().map_err(db_error)? != expected || target.len().map_err(db_error)? != expected || names.len().map_err(db_error)? != expected {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "migration count mismatch"));
+        }
+        let mut gram_count = 0u64;
+        for item in legacy.iter().map_err(db_error)? {
+            let (key, value) = item.map_err(db_error)?;
+            let k = key.value();
+            if k.len() != 16 { return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid legacy key")); }
+            let volume = u64::from_be_bytes(k[..8].try_into().unwrap());
+            let frn = u64::from_be_bytes(k[8..].try_into().unwrap());
+            let entry = Self::decode(volume, frn, value.value())?;
+            let new_key = Self::key128(volume, u128::from(frn));
+            let mut row = u128::from(entry.parent_file_reference_number).to_le_bytes().to_vec();
+            row.extend_from_slice(&value.value()[8..]);
+            let stored = target.get(new_key.as_slice()).map_err(db_error)?
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing migrated row"))?;
+            if stored.value() != row.as_slice() {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "migration row mismatch"));
+            }
+            let mut posting = entry.name.to_lowercase().into_bytes();
+            posting.push(0);
+            posting.extend_from_slice(&new_key);
+            if names.get(posting.as_slice()).map_err(db_error)?.is_none() {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "missing name posting"));
+            }
+            for gram in Self::grams(&entry.name) {
+                let mut posting = gram.into_bytes();
+                posting.push(0);
+                posting.extend_from_slice(&new_key);
+                if grams.get(posting.as_slice()).map_err(db_error)?.is_none() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "missing gram posting"));
+                }
+                gram_count += 1;
+            }
+        }
+        if grams.len().map_err(db_error)? != gram_count {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected gram postings"));
+        }
+        Ok(expected)
     }
 
     /// Store V3 records in a separate 128-bit namespace while the legacy V2
