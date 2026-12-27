@@ -214,7 +214,14 @@ impl IndexStore {
     /// contain a path separator use a bounded-memory scan and resolve paths
     /// lazily from parent FRNs.
     pub fn search(&self, query: &str, limit: usize) -> io::Result<Vec<IndexedEntry>> {
-        let query = query.trim().replace('/', "\\").to_lowercase();
+        let raw = query.trim().replace('/', "\\");
+        let (path_query, query) = if let Some(value) = raw.strip_prefix("path:") {
+            (true, value.to_lowercase())
+        } else if let Some(value) = raw.strip_prefix("name:") {
+            (false, value.to_lowercase())
+        } else {
+            (raw.contains('\\'), raw.to_lowercase())
+        };
         if query.is_empty() || limit == 0 { return Ok(Vec::new()); }
 
         let read = self.db.begin_read().map_err(db_error)?;
@@ -222,7 +229,6 @@ impl IndexStore {
         let entries = read.open_table(ENTRIES).map_err(db_error)?;
         let mut results = Vec::with_capacity(limit.min(256));
 
-        let path_query = query.contains('\\');
         let mut lower = query.as_bytes().to_vec();
         lower.push(0);
         let mut upper = query.as_bytes().to_vec();
