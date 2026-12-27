@@ -19,6 +19,7 @@ enum UiEvent {
     Volumes(HashMap<u64, String>),
     Status(String),
     IndexChanged,
+    IndexProgress(String, u64, bool),
     TrayShow,
     TrayExit,
 }
@@ -30,6 +31,7 @@ struct RustSearchApp {
     query: String,
     results: Vec<IndexedEntry>,
     status: String,
+    progress: HashMap<String, (u64, bool)>,
     command_tx: mpsc::SyncSender<WorkerCommand>,
     event_rx: mpsc::Receiver<UiEvent>,
     pending_search: Option<Instant>,
@@ -47,6 +49,7 @@ impl RustSearchApp {
             query: String::new(),
             results: Vec::new(),
             status: "Opening local index…".into(),
+            progress: HashMap::new(),
             command_tx,
             event_rx,
             pending_search: None,
@@ -72,6 +75,7 @@ impl eframe::App for RustSearchApp {
                 UiEvent::SearchResults(_, _) => {},
                 UiEvent::Volumes(volumes) => self.volume_roots = volumes,
                 UiEvent::Status(status) => self.status = status,
+                UiEvent::IndexProgress(drive, count, complete) => { self.progress.insert(drive, (count, complete)); },
                 UiEvent::TrayShow => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -91,6 +95,8 @@ impl eframe::App for RustSearchApp {
         }
 
         egui::CentralPanel::default().show(ctx, |ui| {
+            ui.style_mut().text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(15.0));
+            ui.style_mut().text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(15.0));
             ui.add_space(18.0);
             ui.horizontal(|ui| {
                 ui.heading("RustSearch");
@@ -137,11 +143,27 @@ impl eframe::App for RustSearchApp {
 
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(&self.status).size(14.0));
+                let status = localized_status(&self.status, self.language);
+                ui.label(egui::RichText::new(status).size(14.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(egui::RichText::new(match (self.language, self.results.len()) { (Language::Russian, 500) => "500 результатов (достигнут лимит)".to_owned(), (Language::English, 500) => "500 results (limit reached)".to_owned(), (Language::Russian, n) => format!("Результатов: {n}"), (Language::English, n) => format!("Results: {n}") }).small().weak());
                 });
             });
+            if self.status.contains("Windows error 5:") {
+                ui.label(egui::RichText::new(match self.language {
+                    Language::English => "NTFS access denied. Restart RustSearch as administrator.",
+                    Language::Russian => "Нет доступа к NTFS. Перезапустите RustSearch от имени администратора.",
+                }).color(egui::Color32::from_rgb(240, 170, 75)));
+            }
+            for (drive, (count, complete)) in &self.progress {
+                ui.horizontal(|ui| {
+                    if !complete { ui.spinner(); }
+                    ui.label(match self.language {
+                        Language::English => format!("{drive} — {count} records processed this session"),
+                        Language::Russian => format!("{drive} — обработано записей за сеанс: {count}"),
+                    });
+                });
+            }
             ui.separator();
 
             if self.query.trim().is_empty() {
@@ -223,6 +245,25 @@ impl eframe::App for RustSearchApp {
         }
         ctx.request_repaint_after(Duration::from_millis(250));
     }
+}
+
+fn localized_status(status: &str, language: Language) -> String {
+    if language == Language::English { return status.to_owned(); }
+    let translations = [
+        ("Opening local index", "Открытие локального индекса"),
+        ("Building index for", "Индексация диска"),
+        ("journal unavailable", "журнал недоступен"),
+        ("checkpoint read failed", "ошибка чтения контрольной точки"),
+        ("MFT page write failed", "ошибка записи MFT"),
+        ("Search failed", "Ошибка поиска"),
+        ("Index synchronized. Waiting for native NTFS change notifications", "Индекс синхронизирован. Ожидание изменений NTFS"),
+        ("index live", "индекс обновлён"),
+        ("change records", "записей изменений"),
+        ("No accessible fixed NTFS volumes found.", "Нет доступных локальных томов NTFS."),
+    ];
+    let mut result = status.to_owned();
+    for (en, ru) in translations { result = result.replace(en, ru); }
+    result
 }
 
 fn open_path_async(path: String) {
@@ -312,6 +353,7 @@ fn sync_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
     };
 
     if let Some(mut checkpoint) = baseline.take() {
+        let mut processed = 0u64;
         let snapshot_usn = checkpoint.last_usn;
         let mut cursor = rustsearch_ntfs::EnumerationCheckpoint {
             next_file_reference_number: checkpoint.next_file_reference_number,
@@ -328,6 +370,9 @@ fn sync_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
                         return;
                     }
                     cursor = next;
+                    processed = processed.saturating_add(records.len() as u64);
+                    let _ = events.send(UiEvent::IndexProgress(volume.drive.clone(), processed, page_completed));
+                    let _ = events.send(UiEvent::IndexChanged);
                     if page_completed {
                         checkpoint.mft_complete = true;
                         if let Err(error) = index.apply_usn_page(volume_id, &[], checkpoint) {
