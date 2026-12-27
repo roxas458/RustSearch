@@ -1,0 +1,10 @@
+[package]
+name = "rustsearch-ntfs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rustsearch-core = { path = "../rustsearch-core" }
+thiserror.workspace = true
