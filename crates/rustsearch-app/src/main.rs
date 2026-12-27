@@ -168,7 +168,7 @@ impl eframe::App for RustSearchApp {
             let response = ui.add_sized(
                 [ui.available_width(), 42.0],
                 egui::TextEdit::singleline(&mut self.query)
-                    .hint_text(match self.language { Language::English => "Search files…  name:report  path:Users\\Documents", Language::Russian => "Поиск файлов…  name:report  path:Users\\Documents" })
+                    .hint_text(match self.language { Language::English => "Search files…  name:report  ext:pdf  type:folder  volume:C:", Language::Russian => "Поиск файлов…  name:report  ext:pdf  type:folder  volume:C:" })
                     .font(egui::TextStyle::Heading),
             );
             if response.changed() {
@@ -282,7 +282,7 @@ impl eframe::App for RustSearchApp {
                             if column + 1 < headers.len() {
                                 let grip = ui.add_sized([7.0, 26.0], egui::Label::new("⋮").sense(egui::Sense::drag()).selectable(false));
                                 if grip.dragged() {
-                                    self.column_widths[column] = (self.column_widths[column] + grip.drag_delta().x).clamp(70.0, 700.0);
+                                    self.column_widths[column] = (self.column_widths[column] + ctx.input(|i| i.pointer.delta().x)).clamp(70.0, 700.0);
                                     ctx.request_repaint();
                                 }
                                 grip.on_hover_text(match self.language { Language::English => "Drag to resize this column", Language::Russian => "Перетащите, чтобы изменить ширину столбца" });
@@ -400,6 +400,50 @@ impl eframe::App for RustSearchApp {
 
 fn entry_key(entry: &IndexedEntry) -> (u64, u128) {
     (entry.volume_id, entry.file_reference_number)
+}
+
+#[derive(Default)]
+struct QueryFilters {
+    extension: Option<String>,
+    kind: Option<bool>,
+    volume: Option<String>,
+}
+
+fn split_query_filters(query: &str) -> (String, QueryFilters) {
+    let mut terms = Vec::new();
+    let mut filters = QueryFilters::default();
+    for token in query.split_whitespace() {
+        if let Some(value) = token.strip_prefix("ext:").filter(|v| !v.is_empty()) {
+            filters.extension = Some(value.trim_start_matches('.').to_lowercase());
+        } else if let Some(value) = token.strip_prefix("type:") {
+            match value.to_ascii_lowercase().as_str() {
+                "file" | "files" => filters.kind = Some(false),
+                "folder" | "folders" | "dir" => filters.kind = Some(true),
+                _ => terms.push(token),
+            }
+        } else if let Some(value) = token.strip_prefix("volume:").filter(|v| !v.is_empty()) {
+            filters.volume = Some(value.to_ascii_lowercase());
+        } else {
+            terms.push(token);
+        }
+    }
+    (terms.join(" "), filters)
+}
+
+fn matches_query_filters(entry: &IndexedEntry, roots: &HashMap<u64, String>, filters: &QueryFilters) -> bool {
+    if let Some(want_directory) = filters.kind {
+        if (entry.file_attributes & 0x10 != 0) != want_directory { return false; }
+    }
+    if let Some(extension) = filters.extension.as_deref() {
+        let actual = std::path::Path::new(&entry.name).extension()
+            .and_then(|v| v.to_str()).unwrap_or("").to_lowercase();
+        if actual != extension { return false; }
+    }
+    if let Some(volume) = filters.volume.as_deref() {
+        let Some(root) = roots.get(&entry.volume_id) else { return false; };
+        if !root.to_lowercase().contains(volume) { return false; }
+    }
+    true
 }
 
 fn file_kind_key(entry: &IndexedEntry) -> String {
@@ -889,13 +933,14 @@ fn main() -> eframe::Result<()> {
             match command {
                 WorkerCommand::Search(id, query, roots) => {
                     if search_generation.load(Ordering::Acquire) != id { continue; }
-                    let result = search_index.search_cancellable(&query, 500, || {
+                    let (base_query, filters) = split_query_filters(&query);
+                    let result = search_index.search_cancellable(&base_query, 500, || {
                         search_shutdown.load(Ordering::Acquire) || search_generation.load(Ordering::Acquire) != id
                     });
                     if search_generation.load(Ordering::Acquire) != id { continue; }
                     match result {
                         Ok(mut results) => {
-                            results.retain(|entry| roots.contains_key(&entry.volume_id));
+                            results.retain(|entry| matches_query_filters(entry, &roots, &filters));
                             let _ = search_events.send(UiEvent::SearchResults(id, results.clone()));
                             let (lock, wake) = &*search_metadata;
                             if let Ok(mut pending) = lock.lock() { *pending = Some((id, results, roots)); wake.notify_one(); }
