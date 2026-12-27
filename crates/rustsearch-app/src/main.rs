@@ -654,7 +654,7 @@ fn main() -> eframe::Result<()> {
     let search_index = Arc::clone(&index);
     let search_events = event_tx.clone();
     let search_worker = thread::spawn(move || {
-        let mut metadata_cache: HashMap<(u64, u128), FileDetails> = HashMap::new();
+        let mut metadata_cache: HashMap<(u64, u128), (i64, Instant, FileDetails)> = HashMap::new();
         while !search_shutdown.load(Ordering::Acquire) {
             let command = match command_rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(command) => command,
@@ -672,14 +672,17 @@ fn main() -> eframe::Result<()> {
                             for entry in &results {
                                 if search_shutdown.load(Ordering::Acquire) { break; }
                                 let key = (entry.volume_id, entry.file_reference_number);
-                                if let Some(cached) = metadata_cache.get(&key) { details.insert(key, cached.clone()); continue; }
+                                if let Some((usn, loaded, cached)) = metadata_cache.get(&key) {
+                                    if *usn == entry.usn && loaded.elapsed() < Duration::from_secs(5) { details.insert(key, cached.clone()); continue; }
+                                }
                                 let drive = (entry.volume_id & 255) as u8 as char;
                                 if !drive.is_ascii_alphabetic() { continue; }
                                 let path = format!("{}:\\{}", drive, entry.path);
                                 if let Ok(meta) = std::fs::metadata(path) {
                                     let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|t| format_utc(t.as_secs()));
                                     let detail = FileDetails { size: if meta.is_file() { Some(meta.len()) } else { None }, modified };
-                                    metadata_cache.insert(key, detail.clone());
+                                    if metadata_cache.len() >= 4096 { metadata_cache.clear(); }
+                                    metadata_cache.insert(key, (entry.usn, Instant::now(), detail.clone()));
                                     details.insert(key, detail);
                                 }
                             }
@@ -702,8 +705,9 @@ fn main() -> eframe::Result<()> {
     let _tray_icon = {
         use tray_icon::{menu::{Menu, MenuItem, MenuEvent}, Icon, TrayIconBuilder};
         let menu = Menu::new();
-        let show = MenuItem::new("Open RustSearch", true, None);
-        let exit = MenuItem::new("Exit", true, None);
+        let language = load_language();
+        let show = MenuItem::new(if language == Language::Russian { "Открыть RustSearch" } else { "Open RustSearch" }, true, None);
+        let exit = MenuItem::new(if language == Language::Russian { "Выход" } else { "Exit" }, true, None);
         let _ = menu.append(&show);
         let _ = menu.append(&exit);
         let show_id = show.id().clone();
