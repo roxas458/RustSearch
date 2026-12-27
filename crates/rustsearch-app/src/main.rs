@@ -688,36 +688,41 @@ fn sync_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
 }
 
 fn run_indexing(index: Arc<IndexStore>, events: mpsc::Sender<UiEvent>, shutdown: Arc<AtomicBool>) {
-    let volumes = match discover_volumes() {
-        Ok(volumes) => volumes,
-        Err(error) => {
-            let _ = events.send(UiEvent::Status(format!("NTFS volume discovery failed: {error}")));
-            return;
-        }
-    };
-    if let Ok(count) = index.entry_count() { let _ = events.send(UiEvent::IndexCount(count)); }
-    let roots = volumes.iter().map(|volume| (volume_key(volume), volume.drive.clone())).collect();
-    let _ = events.send(UiEvent::Volumes(roots));
-    if volumes.is_empty() {
-        let _ = events.send(UiEvent::Status("No accessible fixed NTFS volumes found.".into()));
-        return;
-    }
-
-    for volume in &volumes {
-        sync_volume(&index, volume, &events, &shutdown);
-    }
-    // Individual errors stay visible; do not claim synchronization succeeded after a failed volume.
-    if volumes.iter().all(|v| query_journal(v).ok().is_some_and(|journal| index.checkpoint(volume_key(v)).ok().flatten().is_some_and(|c| c.mft_complete && c.journal_id == journal.journal_id && c.last_usn == journal.next_usn))) {
-        let _ = events.send(UiEvent::Status("Index synchronized. Waiting for native NTFS change notifications…".into()));
-    }
-    // Read only available journal records; never wait for future USN events.
-    // A bounded idle interval allows cooperative shutdown and fair volume rotation.
+    let mut volumes = Vec::new();
+    let mut roots: HashMap<u64, String> = HashMap::new();
+    let mut last_discovery = None::<Instant>;
+    let mut last_count = None;
     while !shutdown.load(Ordering::Acquire) {
+        if last_discovery.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+            last_discovery = Some(Instant::now());
+            match discover_volumes() {
+                Ok(found) => {
+                    let next: HashMap<u64, String> = found.iter().map(|v| (volume_key(v), v.drive.clone())).collect();
+                    if next != roots {
+                        roots = next;
+                        let _ = events.send(UiEvent::Volumes(roots.clone()));
+                        let _ = events.send(UiEvent::IndexChanged);
+                    }
+                    if found.is_empty() && !volumes.is_empty() {
+                        let _ = events.send(UiEvent::Status("No accessible fixed NTFS volumes found.".into()));
+                    }
+                    volumes = found;
+                }
+                Err(error) => {
+                    let _ = events.send(UiEvent::Status(format!("NTFS volume discovery failed: {error}")));
+                }
+            }
+        }
         for volume in &volumes {
             if shutdown.load(Ordering::Acquire) { break; }
             sync_volume(&index, volume, &events, &shutdown);
         }
-        if let Ok(count) = index.entry_count() { let _ = events.send(UiEvent::IndexCount(count)); }
+        if let Ok(count) = index.entry_count() {
+            if last_count != Some(count) {
+                last_count = Some(count);
+                let _ = events.send(UiEvent::IndexCount(count));
+            }
+        }
         for _ in 0..10 {
             if shutdown.load(Ordering::Acquire) { break; }
             thread::sleep(Duration::from_millis(50));
@@ -882,7 +887,8 @@ fn main() -> eframe::Result<()> {
                     });
                     if search_generation.load(Ordering::Acquire) != id { continue; }
                     match result {
-                        Ok(results) => {
+                        Ok(mut results) => {
+                            results.retain(|entry| roots.contains_key(&entry.volume_id));
                             let _ = search_events.send(UiEvent::SearchResults(id, results.clone()));
                             let (lock, wake) = &*search_metadata;
                             if let Ok(mut pending) = lock.lock() { *pending = Some((id, results, roots)); wake.notify_one(); }
