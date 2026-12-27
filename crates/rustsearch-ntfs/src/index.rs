@@ -224,6 +224,7 @@ impl IndexStore {
             let mut target = write.open_table(MIGRATED).map_err(db_error)?;
             let mut names = write.open_table(MIGRATED_NAMES).map_err(db_error)?;
             let mut grams = write.open_table(MIGRATED_GRAMS).map_err(db_error)?;
+            let mut parents = write.open_table(UNIFIED_PARENTS).map_err(db_error)?;
             let mut schema = write.open_table(SCHEMA).map_err(db_error)?;
             // A shadow snapshot is prepared only once; it is not the live index.
             if schema.get("legacy_snapshot_version").map_err(db_error)?.is_some() {
@@ -243,6 +244,9 @@ impl IndexStore {
                 row.extend_from_slice(&u128::from(entry.parent_file_reference_number).to_le_bytes());
                 row.extend_from_slice(&value.value()[8..]);
                 target.insert(new_key.as_slice(), row.as_slice()).map_err(db_error)?;
+                let mut parent_key = Self::key128(volume, u128::from(entry.parent_file_reference_number)).to_vec();
+                parent_key.extend_from_slice(&u128::from(frn).to_be_bytes());
+                parents.insert(parent_key.as_slice(), &[][..]).map_err(db_error)?;
                 let mut posting = entry.name.to_lowercase().into_bytes();
                 posting.push(0);
                 posting.extend_from_slice(&new_key);
@@ -341,6 +345,60 @@ impl IndexStore {
         }
         write.commit().map_err(db_error)?;
         Ok(())
+    }
+
+    /// Search the staging index without truncating file identifiers.
+    pub fn search_unified(&self, query: &str, limit: usize) -> io::Result<Vec<(UnifiedEntry, String)>> {
+        let query = query.trim().replace('/', "\\").to_lowercase();
+        if query.is_empty() || limit == 0 { return Ok(Vec::new()); }
+        let read = self.db.begin_read().map_err(db_error)?;
+        let entries = read.open_table(MIGRATED).map_err(db_error)?;
+        let names = read.open_table(MIGRATED_NAMES).map_err(db_error)?;
+        let mut results = Vec::with_capacity(limit.min(256));
+        let (mode, needle) = if let Some(q) = query.strip_prefix("contains:") { (1, q) }
+            else if let Some(q) = query.strip_prefix("path:") { (2, q) }
+            else if let Some(q) = query.strip_prefix("name:") { (0, q) }
+            else if query.contains('\\') { (2, query.as_str()) }
+            else { (0, query.as_str()) };
+        if needle.is_empty() { return Ok(results); }
+        let mut upper = needle.as_bytes().to_vec();
+        upper.push(255);
+        let mut candidates = if mode == 0 {
+            names.range(needle.as_bytes()..upper.as_slice()).map_err(db_error)?
+        } else {
+            names.iter().map_err(db_error)?
+        };
+        for item in &mut candidates {
+            let (posting, _) = item.map_err(db_error)?;
+            let p = posting.value();
+            if p.len() < 25 { return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid unified posting")); }
+            let key = &p[p.len()-24..];
+            let volume = u64::from_be_bytes(key[..8].try_into().unwrap());
+            let frn = u128::from_be_bytes(key[8..].try_into().unwrap());
+            let row = entries.get(key).map_err(db_error)?
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "dangling unified posting"))?;
+            let entry = UnifiedEntry::decode(volume, frn, row.value())?;
+            if mode == 1 && !entry.name.to_lowercase().contains(needle) { continue; }
+            let mut parts = vec![entry.name.clone()];
+            let mut visited = std::collections::HashSet::new();
+            visited.insert(frn);
+            let mut parent = entry.parent_file_reference_number;
+            while visited.insert(parent) {
+                let key = Self::key128(volume, parent);
+                let Some(row) = entries.get(key.as_slice()).map_err(db_error)? else { break; };
+                let ancestor = UnifiedEntry::decode(volume, parent, row.value())?;
+                if !ancestor.name.is_empty() && ancestor.parent_file_reference_number != parent {
+                    parts.push(ancestor.name);
+                }
+                parent = ancestor.parent_file_reference_number;
+            }
+            parts.reverse();
+            let path = parts.join("\\");
+            if mode == 2 && !path.to_lowercase().contains(needle) { continue; }
+            results.push((entry, path));
+            if results.len() >= limit { break; }
+        }
+        Ok(results)
     }
 
     /// Verify the shadow snapshot against the current legacy source.
