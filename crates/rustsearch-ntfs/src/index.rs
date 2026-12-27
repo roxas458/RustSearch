@@ -591,6 +591,37 @@ mod tests {
         let _ = fs::remove_file(path);
     }
 
+
+    #[test]
+    #[ignore = "manual stress benchmark; creates one million synthetic 128-bit FRN records"]
+    fn benchmark_one_million_v3_records_in_bounded_batches() {
+        let path = temp_path();
+        let _ = fs::remove_file(&path);
+        let index = IndexStore::open(&path).unwrap();
+        let started = std::time::Instant::now();
+        const TOTAL: u128 = 1_000_000;
+        const BATCH: u128 = 10_000;
+        for batch in 0..(TOTAL / BATCH) {
+            let records: Vec<UsnRecordV3> = (0..BATCH).map(|offset| {
+                let id = batch * BATCH + offset + 1;
+                UsnRecordV3 {
+                    file_reference_number: (0x1234u128 << 96) | id,
+                    parent_file_reference_number: 1,
+                    usn: id as i64,
+                    timestamp: 0,
+                    reason: 0x100,
+                    file_attributes: 0,
+                    file_name: format!("synthetic-{id:07}.dat"),
+                }
+            }).collect();
+            index.apply_v3_records(77, &records).unwrap();
+        }
+        let elapsed = started.elapsed();
+        eprintln!("Indexed {TOTAL} synthetic records in {elapsed:?}");
+        drop(index);
+        let _ = fs::remove_file(path);
+    }
+
     #[test]
     fn contains_query_finds_middle_of_filename() {
         let path = temp_path();
