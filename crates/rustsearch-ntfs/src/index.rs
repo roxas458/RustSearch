@@ -534,9 +534,14 @@ impl IndexStore {
     /// Search descendants using bounded depth-first traversal in a single read snapshot.
     pub fn search_subtree(&self, volume_id: u64, root: FileReferenceNumber,
         query: &str, limit: usize) -> io::Result<Vec<UnifiedEntry>> {
+        let read = self.db.begin_read().map_err(db_error)?;
+        Self::search_subtree_snapshot(&read, volume_id, root, query, limit)
+    }
+
+    fn search_subtree_snapshot(read: &redb::ReadTransaction, volume_id: u64, root: FileReferenceNumber,
+        query: &str, limit: usize) -> io::Result<Vec<UnifiedEntry>> {
         let mut results = Vec::with_capacity(limit.min(256));
         if limit == 0 { return Ok(results); }
-        let read = self.db.begin_read().map_err(db_error)?;
         let parents = read.open_table(UNIFIED_PARENTS).map_err(db_error)?;
         let entries = read.open_table(MIGRATED).map_err(db_error)?;
         let needle = query.replace('/', "\\").to_lowercase();
@@ -607,7 +612,7 @@ impl IndexStore {
             let (Some(volume), Some(root)) = (volume, root) else {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid subtree scope"));
             };
-            let scoped = self.search_subtree(volume, root, filter, limit)?;
+            let scoped = Self::search_subtree_snapshot(&read, volume, root, filter, limit)?;
             for entry in scoped {
                 let mut parts = vec![entry.name.clone()];
                 let mut visited = std::collections::HashSet::new();
