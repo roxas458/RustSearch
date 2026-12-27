@@ -205,6 +205,14 @@ impl IndexStore {
                 remove.push((key.value().to_vec(), Self::name_key(&entry.name, volume_id, frn)));
             }
             for (entry_key, name_key) in remove {
+                let frn = u64::from_be_bytes(entry_key[8..16].try_into().unwrap());
+                if let Some(value) = entries.get(entry_key.as_slice()).map_err(db_error)? {
+                    let old = Self::decode(volume_id, frn, value.value())?;
+                    for gram in Self::grams(&old.name) {
+                        let gram_key = Self::gram_key(&gram, volume_id, frn);
+                        ngrams.remove(gram_key.as_slice()).map_err(db_error)?;
+                    }
+                }
                 entries.remove(entry_key.as_slice()).map_err(db_error)?;
                 names.remove(name_key.as_slice()).map_err(db_error)?;
             }
