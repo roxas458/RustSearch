@@ -299,6 +299,16 @@ impl IndexStore {
         self.apply_unified_batch(records, None)
     }
 
+    pub fn apply_unified_v2_page(&self, volume_id: u64, records: &[UsnRecordV2], checkpoint: IndexCheckpoint) -> io::Result<()> {
+        let records: Vec<_> = records.iter().map(|r| UnifiedEntry::from_v2(volume_id, r)).collect();
+        self.apply_unified_page(volume_id, &records, checkpoint)
+    }
+
+    pub fn apply_unified_v3_page(&self, volume_id: u64, records: &[UsnRecordV3], checkpoint: IndexCheckpoint) -> io::Result<()> {
+        let records: Vec<_> = records.iter().map(|r| UnifiedEntry::from_v3(volume_id, r)).collect();
+        self.apply_unified_page(volume_id, &records, checkpoint)
+    }
+
     pub fn apply_unified_page(&self, volume_id: u64, records: &[UnifiedEntry], checkpoint: IndexCheckpoint) -> io::Result<()> {
         if records.iter().any(|r| r.volume_id != volume_id) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "mixed-volume journal page"));
@@ -614,6 +624,24 @@ impl IndexStore {
         }
         write.commit().map_err(db_error)?;
         Ok(())
+    }
+
+    pub fn unified_checkpoint(&self, volume_id: u64) -> io::Result<Option<IndexCheckpoint>> {
+        let read = self.db.begin_read().map_err(db_error)?;
+        let table = read.open_table(UNIFIED_CHECKPOINTS).map_err(db_error)?;
+        let Some(value) = table.get(volume_id.to_be_bytes().as_slice()).map_err(db_error)? else {
+            return Ok(None);
+        };
+        let bytes = value.value();
+        if bytes.len() != 25 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid checkpoint"));
+        }
+        Ok(Some(IndexCheckpoint {
+            journal_id: u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
+            last_usn: i64::from_le_bytes(bytes[8..16].try_into().unwrap()),
+            next_file_reference_number: u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
+            mft_complete: bytes[24] != 0,
+        }))
     }
 
     pub fn checkpoint(&self, volume_id: u64) -> io::Result<Option<IndexCheckpoint>> {
