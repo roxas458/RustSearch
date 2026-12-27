@@ -365,10 +365,10 @@ mod tests {
             file_name: "Report.pdf".into(),
         };
         index.apply_usn_page(9, &[directory, subdirectory, file], IndexCheckpoint::default()).unwrap();
-        let results = index.search("path:users\\\\documents", 10).unwrap();
+        let results = index.search("path:users/documents", 10).unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].name, "Report.pdf");
-        assert_eq!(results[0].path, "Users\\\\Documents\\\\Report.pdf");
+        assert_eq!(results[0].path, "Users\\Documents\\Report.pdf");
         drop(index);
         let _ = fs::remove_file(path);
     }
