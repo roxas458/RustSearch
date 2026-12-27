@@ -114,6 +114,7 @@ pub use windows::{
     enumerate_mft_page,
     query_journal,
     read_journal_page,
+    wait_journal_page,
     EnumerationCheckpoint,
     EnumerationStats,
     NtfsError,
