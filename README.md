@@ -1,46 +1,48 @@
 # RustSearch
 
-**Fast, lightweight file search for Windows, powered by native NTFS metadata enumeration.**
+**Fast, lightweight Windows file search powered by NTFS metadata.**
 
-RustSearch is an open-source Windows desktop application written in Rust. Its goal is to make filename search feel instantaneous by querying NTFS metadata instead of repeatedly walking directory trees.
+RustSearch is an open-source Rust desktop application aiming for instant filename lookup with a disk-backed index and incremental updates from the NTFS USN Journal.
 
-> **Development status:** Early development (0.1.0). The native NTFS backend now contains volume discovery, paged MFT enumeration, USN journal query/read primitives, a compact append-only metadata store, and safe USN v2 parsing. The desktop UI is still a shell and is not connected to the index yet.
+> **Development status:** Early 0.1.0 development. Native NTFS enumeration, a transactional on-disk B-tree index, prefix search, and a background MFT/USN synchronization loop have been connected. The Windows runtime has not yet been manually built or validated.
 
-## Current implementation
+## Implemented
 
-- [x] Rust workspace with separate core, NTFS backend, and desktop app crates.
-- [x] Case-insensitive name/path matching primitives.
-- [x] NTFS volume discovery for fixed drive-letter volumes.
-- [x] Native Windows volume handles and page-based `FSCTL_ENUM_USN_DATA` MFT enumeration.
-- [x] Parallel parsing of bounded MFT pages using Rayon.
-- [x] USN journal metadata query and incremental page reader.
-- [x] Resumable MFT cursor data and cancellation between enumeration pages.
-- [x] Parent-reference path resolution primitives with cycle/depth protection.
-- [x] Append-only disk index writer with checkpoint header.
-- [x] Bounds-checked USN_RECORD_V2 parser and Unicode tests.
-- [ ] Recovery and compaction of interrupted index writes.
-- [ ] Complete USN change application, rename/delete handling, and journal-reset recovery.
-- [ ] Full support for USN_RECORD_V3/V4 and non-drive-letter NTFS mount points.
-- [ ] Connect the index and search engine to the desktop UI.
-- [ ] Real Windows runtime validation and performance measurements.
+- Native discovery of fixed NTFS drive-letter volumes, including volume serial numbers.
+- Paged `FSCTL_ENUM_USN_DATA` MFT enumeration.
+- `FSCTL_QUERY_USN_JOURNAL` and `FSCTL_READ_USN_JOURNAL` access.
+- Bounds-checked USN_RECORD_V2 parsing and Unicode filename support.
+- Transactional redb storage: primary file-reference table, secondary name-prefix table, and per-volume checkpoints.
+- Atomic application of each USN page together with its cursor.
+- Create/update, delete, and paired rename-new-name handling with stale secondary-key removal.
+- Journal ID and lowest-valid-USN checks to detect rollover and request a safe rebuild.
+- Persistent MFT-completion marker so an interrupted first scan is not mistaken for a complete index.
+- Prefix search through an on-disk B-tree range rather than loading the full file catalogue into memory.
+- Background MFT indexing and periodic USN Journal replay, separate from the GUI thread.
+- Debounced GUI search and asynchronous result delivery.
+- Bounded two-thread Rayon pool and short pauses between MFT pages.
 
-## Planned architecture
+## Current limitations
 
-| Component | Responsibility |
+- USN_RECORD_V3/V4 are not implemented yet; unsupported record versions are skipped.
+- Search currently uses case-insensitive filename-prefix matching, not arbitrary substring or content search.
+- Search results currently show filename, volume serial, and file reference; full path reconstruction and open-in-Explorer actions remain to be integrated.
+- Non-drive-letter NTFS mount points and removable/non-fixed volumes are not enumerated.
+- Journal rollover triggers a rebuild on the next synchronization pass; a full recovery UX is still needed.
+- Access to raw NTFS volume metadata may require running with suitable Windows permissions.
+- No performance claims are made until manual Windows measurements are completed.
+
+## Architecture
+
+| Crate | Responsibility |
 | --- | --- |
-| `rustsearch-core` | Search models, matching, and parent-reference path resolution |
-| `rustsearch-ntfs` | Windows volume access, MFT/USN parsing, enumeration, and disk index |
-| `rustsearch-app` | Desktop UI, background tasks, and application lifecycle |
+| `rustsearch-core` | Search primitives and parent-reference path model |
+| `rustsearch-ntfs` | Windows volume access, MFT/USN parsing, redb index and checkpoint validation |
+| `rustsearch-app` | egui desktop UI, asynchronous search, and background synchronization |
 
-## Platform
+## Manual build (not run automatically)
 
-- Windows 10 and Windows 11
-- NTFS volumes for metadata-based indexing
-- Non-NTFS volumes are not indexed by the native backend yet
-
-## Manual build
-
-A recent stable Rust toolchain with the MSVC target is recommended.
+Use a recent stable Rust toolchain with the MSVC target on Windows.
 
 ```powershell
 cargo check --workspace
@@ -48,11 +50,11 @@ cargo test --workspace
 cargo run -p rustsearch-app
 ```
 
-Builds and tests are currently run manually on request. No GitHub Actions build workflow is configured.
+GitHub Actions build workflows are intentionally disabled. Builds and tests are run only when explicitly requested.
 
-## Safety and permissions
+## Data location
 
-RustSearch is designed to read filesystem metadata only. Access to volume metadata may require administrator privileges depending on Windows version and volume policy. RustSearch must explain access failures clearly and must never silently elevate itself.
+The local database is stored at `%LOCALAPPDATA%\\RustSearch\\index.redb`.
 
 ## License
 
