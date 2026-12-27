@@ -6,7 +6,7 @@
 
 use std::io;
 use std::path::Path;
-use redb::{Database, ReadableTable, TableDefinition};
+use redb::{ReadableTableMetadata, Database, ReadableTable, TableDefinition};
 use crate::{UsnJournalInfo, UsnRecordV2, UsnRecordV3, UsnRecordV4};
 
 const ENTRIES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("entries");
