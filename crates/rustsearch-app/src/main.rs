@@ -317,7 +317,7 @@ fn sync_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
             match read_journal_page(volume, current, start_usn, u32::MAX, &mut buffer) {
                 Ok((next_usn, records)) if next_usn > start_usn => {
                     checkpoint.last_usn = next_usn;
-                    if let Err(error) = index.apply_usn_page(volume_id, &records, checkpoint) {
+                    if let Err(error) = index.apply_mixed_page(volume_id, &records.v2, &records.v3, &records.v4, checkpoint) {
                         send(format!("{}: journal update failed ({error})", volume.drive));
                         return;
                     }
@@ -355,7 +355,7 @@ fn monitor_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
         match wait_journal_page(volume, journal, checkpoint.last_usn, u32::MAX, 1_000, &mut buffer) {
             Ok((next_usn, records)) if next_usn > checkpoint.last_usn => {
                 checkpoint.last_usn = next_usn;
-                if let Err(error) = index.apply_usn_page(volume_id, &records, checkpoint) {
+                if let Err(error) = index.apply_mixed_page(volume_id, &records.v2, &records.v3, &records.v4, checkpoint) {
                     send(format!("{}: live index update failed ({error})", volume.drive));
                 } else {
                     send(format!("{}: index live • {} change records", volume.drive, records.len()));
