@@ -631,7 +631,47 @@ fn run_indexing(index: Arc<IndexStore>, events: mpsc::Sender<UiEvent>, shutdown:
     }
 }
 
+#[cfg(windows)]
+fn ensure_elevated() -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    // Avoid an elevation loop if Windows starts the relaunch with the marker.
+    if std::env::args_os().any(|arg| arg == "--elevated-relaunch") {
+        return Ok(());
+    }
+    let is_admin = unsafe { IsUserAnAdmin() } != 0;
+    if is_admin { return Ok(()); }
+
+    let executable = std::env::current_exe()
+        .map_err(|error| format!("Cannot locate executable: {error}"))?;
+    let operation: Vec<u16> = "runas".encode_utf16().chain(Some(0)).collect();
+    let file: Vec<u16> = executable.as_os_str().encode_wide().chain(Some(0)).collect();
+    let parameters: Vec<u16> = "--elevated-relaunch".encode_utf16().chain(Some(0)).collect();
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            operation.as_ptr(),
+            file.as_ptr(),
+            parameters.as_ptr(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (result as isize) <= 32 {
+        return Err("Windows did not start the elevated RustSearch process (UAC may have been cancelled).".into());
+    }
+    Ok(())
+}
+
 fn main() -> eframe::Result<()> {
+    #[cfg(windows)]
+    if let Err(message) = ensure_elevated() {
+        eprintln!("{message}");
+        return Ok(());
+    }
+
     // Keep parallel page parsing bounded so indexing does not monopolize CPUs.
     let _ = rayon::ThreadPoolBuilder::new().num_threads(2).build_global();
     let path = database_path();
