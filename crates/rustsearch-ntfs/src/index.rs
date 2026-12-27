@@ -155,6 +155,13 @@ impl IndexStore {
             store.discard_legacy_migration()?;
             store.prepare_legacy_migration()?;
             store.validate_legacy_migration()?;
+            // Ensure empty databases also have all runtime tables after snapshot reset.
+            let initialize = store.db.begin_write().map_err(db_error)?;
+            {
+                initialize.open_table(UNIFIED_TOMBSTONES).map_err(db_error)?;
+                initialize.open_table(UNIFIED_CHECKPOINTS).map_err(db_error)?;
+            }
+            initialize.commit().map_err(db_error)?;
             let write = store.db.begin_write().map_err(db_error)?;
             {
                 let mut schema = write.open_table(SCHEMA).map_err(db_error)?;
@@ -581,7 +588,7 @@ impl IndexStore {
                     if record.usn < old_usn { continue; }
                     if record.usn == old_usn && old_bytes.len() >= 40 {
                         let remaining = u32::from_le_bytes(old_bytes[32..36].try_into().unwrap());
-                        if record.remaining_extents >= remaining { continue; }
+                        if u32::from(record.remaining_extents) >= remaining { continue; }
                     }
                 }
                 let mut value = Vec::with_capacity(40 + record.extents.len() * 16);
