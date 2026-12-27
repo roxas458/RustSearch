@@ -12,17 +12,17 @@ RustSearch is an open-source Rust desktop application aiming for instant filenam
 - Paged `FSCTL_ENUM_USN_DATA` MFT enumeration.
 - `FSCTL_QUERY_USN_JOURNAL` and `FSCTL_READ_USN_JOURNAL` access.
 - Bounds-checked USN_RECORD_V2 parsing and Unicode filename support.
-- Transactional redb storage: primary file-reference table, secondary name-prefix table, and per-volume checkpoints.
+- Transactional redb storage: primary file-reference table, filename-prefix B-tree, trigram postings, and per-volume checkpoints.
 - Lazy path reconstruction from parent file references; full paths are not duplicated for every row.
 - Atomic application of each USN page together with its cursor.
 - Create/update, delete, and paired rename-new-name handling with stale secondary-key removal.
 - Journal ID and lowest-valid-USN checks to detect rollover and request a safe rebuild.
 - Persistent MFT-completion marker and next-FRN cursor so interrupted first scans resume from their last committed page after restart.
 - Case-insensitive filename-prefix search through an on-disk B-tree range.
-- `name:` and `path:` query prefixes; path substring queries resolve parent FRNs lazily without loading the complete catalogue into RAM.
+- `name:` prefix, `contains:` filename-substring, and `path:` substring query modes. Filename substring lookup uses an on-disk trigram posting table; path lookup remains a bounded-memory scan with lazy parent-FRN resolution.
 - GUI search results connected to the live index, with asynchronous queries, resolved relative paths, drive-letter labels, Explorer open/select actions, and result context menus for copying names and paths.
 - Background MFT indexing and periodic USN Journal replay, separate from the GUI thread.
-- Debounced GUI search and asynchronous result delivery.
+- Debounced GUI search, bounded one-slot command queue, and asynchronous result delivery to avoid accumulating stale queries.
 - Bounded two-thread Rayon pool and short pauses between MFT pages.
 
 ## Current limitations
@@ -33,7 +33,7 @@ RustSearch is an open-source Rust desktop application aiming for instant filenam
 - Non-drive-letter NTFS mount points and removable/non-fixed volumes are not enumerated.
 - Journal rollover triggers a rebuild on the next synchronization pass; a full recovery UX is still needed.
 - Access to raw NTFS volume metadata may require running with suitable Windows permissions.
-- No performance claims are made until manual Windows measurements are completed.
+- USN Journal synchronization currently polls the journal on a short interval; a blocking notification-driven reader and measured latency tuning remain future work.\n- No performance claims are made until manual Windows measurements are completed.
 
 ## Architecture
 
