@@ -1,6 +1,6 @@
 //! NTFS metadata backend. The record parser is platform-independent so its
-//! bounds checks can be tested on every host. Native volume enumeration will
-//! be added behind cfg(windows) in a subsequent implementation step.
+//! bounds checks can be tested on every host. Native volume discovery, MFT
+//! enumeration, and USN journal access are implemented in the Windows module.
 
 use thiserror::Error;
 
@@ -103,3 +103,18 @@ mod tests {
         assert_eq!(parse_usn_record_v2(&bytes).unwrap().file_name, "Тест.txt");
     }
 }
+
+
+mod windows;
+
+pub use windows::{
+    discover_volumes,
+    enumerate_mft,
+    query_journal,
+    read_journal_page,
+    EnumerationCheckpoint,
+    EnumerationStats,
+    NtfsError,
+    NtfsVolume,
+    UsnJournalInfo,
+};
