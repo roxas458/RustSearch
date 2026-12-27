@@ -6,6 +6,7 @@
 //! in memory.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use rayon::prelude::*;
 use thiserror::Error;
 
 const USN_RECORD_V2_HEADER_SIZE: usize = 60;
@@ -340,7 +341,7 @@ mod win {
             return Err(NtfsError::MalformedBuffer);
         }
 
-        let mut records = Vec::new();
+        let mut raw_records = Vec::new();
         let mut offset = 8usize;
         while offset < returned {
             if returned - offset < 4 { break; }
@@ -348,16 +349,23 @@ mod win {
                 buffer[offset..offset + 4].try_into().map_err(|_| NtfsError::MalformedBuffer)?
             ) as usize;
             if length < 8 || length > returned - offset { break; }
-            let record = &buffer[offset..offset + length];
-            if record.len() >= USN_RECORD_V2_HEADER_SIZE
-                && u16::from_le_bytes([record[4], record[5]]) == 2
-            {
-                if let Ok(parsed) = super::parse_usn_record_v2(record) {
-                    records.push(parsed);
-                }
-            }
+            raw_records.push(&buffer[offset..offset + length]);
             offset += length;
         }
+
+        // Parse a single bounded page in parallel; the 1 MiB page buffer caps
+        // temporary memory regardless of total volume size.
+        let records: Vec<super::UsnRecordV2> = raw_records
+            .into_par_iter()
+            .filter_map(|record| {
+                if record.len() < USN_RECORD_V2_HEADER_SIZE
+                    || u16::from_le_bytes([record[4], record[5]]) != 2
+                {
+                    return None;
+                }
+                super::parse_usn_record_v2(record).ok()
+            })
+            .collect();
 
         let next = EnumerationCheckpoint {
             next_file_reference_number: next_frn,
