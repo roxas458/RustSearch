@@ -33,7 +33,9 @@ RustSearch is an open-source Rust desktop application aiming for instant filenam
 - Non-drive-letter NTFS mount points and removable/non-fixed volumes are not enumerated.
 - Journal rollover triggers a rebuild on the next synchronization pass; a full recovery UX is still needed.
 - Access to raw NTFS volume metadata may require running with suitable Windows permissions.
-- USN Journal synchronization currently polls the journal on a short interval; a blocking notification-driven reader and measured latency tuning remain future work.\n- No performance claims are made until manual Windows measurements are completed.
+- Live synchronization uses blocking `FSCTL_READ_USN_JOURNAL` requests with a one-second timeout and `bytes_to_wait_for`, rotating across mounted volumes without fixed-interval filesystem polling.
+- A dedicated path-component postings index remains future work; `path:` still uses a bounded-memory scan.
+- No performance claims are made until manual Windows measurements are completed.
 
 ## Architecture
 
