@@ -319,10 +319,9 @@ fn monitor_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
     let volume_id = volume_key(volume);
     let send = |message: String| { let _ = events.send(UiEvent::Status(message)); };
     let mut buffer = vec![0u8; 256 * 1024];
-    loop {
-        let journal = match query_journal(volume) {
+    let journal = match query_journal(volume) {
             Ok(journal) => journal,
-            Err(error) => { send(format!("{}: USN monitor reconnecting ({error})", volume.drive)); thread::sleep(Duration::from_secs(2)); continue; }
+            Err(error) => { send(format!("{}: USN monitor reconnecting ({error})", volume.drive)); return; }
         };
         let mut checkpoint = match index.checkpoint(volume_id) {
             Ok(Some(checkpoint)) if checkpoint.mft_complete => checkpoint,
@@ -339,7 +338,6 @@ fn monitor_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
                 checkpoint.last_usn = next_usn;
                 if let Err(error) = index.apply_usn_page(volume_id, &records, checkpoint) {
                     send(format!("{}: live index update failed ({error})", volume.drive));
-                    thread::sleep(Duration::from_secs(1));
                 } else {
                     send(format!("{}: index live • {} change records", volume.drive, records.len()));
                 }
@@ -347,7 +345,6 @@ fn monitor_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
             Ok(_) => {}
             Err(error) => {
                 send(format!("{}: USN monitor reconnecting ({error})", volume.drive));
-                thread::sleep(Duration::from_secs(1));
             }
         }
     }
