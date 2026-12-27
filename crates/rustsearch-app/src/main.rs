@@ -279,6 +279,14 @@ impl eframe::App for RustSearchApp {
                                 self.sort_descending = self.sort_column as usize == column && !self.sort_descending;
                                 self.sort_column = column as u8; self.sort_dirty = true;
                             }
+                            if column + 1 < headers.len() {
+                                let grip = ui.add_sized([7.0, 26.0], egui::Label::new("⋮").sense(egui::Sense::drag()).selectable(false));
+                                if grip.dragged() {
+                                    self.column_widths[column] = (self.column_widths[column] + grip.drag_delta().x).clamp(70.0, 700.0);
+                                    ctx.request_repaint();
+                                }
+                                grip.on_hover_text(match self.language { Language::English => "Drag to resize this column", Language::Russian => "Перетащите, чтобы изменить ширину столбца" });
+                            }
                         }
                         ui.strong(match self.language { Language::English => "Open", Language::Russian => "Открыть" });
                     });
@@ -317,7 +325,7 @@ impl eframe::App for RustSearchApp {
                             let full_path = format!("{}\\{}", root.trim_end_matches('\\'), entry.path);
                             let selected = row_index == self.selected_result;
                             let name_response = ui.allocate_ui_with_layout(egui::vec2(name_width, 26.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                let key = file_kind_key(entry);
+                                let key = full_path.clone();
                                 if let Some(texture) = self.textures.get(&key) {
                                     ui.add(egui::Image::new(texture).fit_to_exact_size(egui::vec2(16.0, 16.0)));
                                 } else {
@@ -836,10 +844,6 @@ fn main() -> eframe::Result<()> {
             for entry in &results {
                 if metadata_shutdown.load(Ordering::Acquire) || metadata_generation.load(Ordering::Acquire) != id { break; }
                 let key = entry_key(entry);
-                let kind = file_kind_key(entry);
-                if icons.len() < shell_icons::CACHE_LIMIT && !icons.contains_key(&kind) {
-                    if let Some(pixels) = icon_cache.get(&kind) { icons.insert(kind, pixels); }
-                }
                 if let Some((usn, loaded, cached)) = metadata_cache.get(&key) {
                     if *usn == entry.usn && loaded.elapsed() < Duration::from_secs(5) {
                         details.insert(key, cached.clone()); continue;
@@ -847,6 +851,9 @@ fn main() -> eframe::Result<()> {
                 }
                 let Some(root) = roots.get(&entry.volume_id) else { continue; };
                 let path = format!("{}\\{}", root.trim_end_matches('\\'), entry.path.trim_start_matches('\\'));
+                if icons.len() < shell_icons::CACHE_LIMIT && !icons.contains_key(&path) {
+                    if let Some(pixels) = icon_cache.get_path(&path) { icons.insert(path.clone(), pixels); }
+                }
                 let detail = match std::fs::symlink_metadata(path) {
                     Ok(meta) => FileDetails {
                         size: meta.is_file().then(|| meta.len()),
