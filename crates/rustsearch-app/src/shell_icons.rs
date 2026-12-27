@@ -1,4 +1,4 @@
-//! Native Shell type icons. Only synthetic names are passed to Shell handlers.
+//! Native Shell type and per-file icons with bounded, expiring caches.
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
@@ -19,23 +19,27 @@ pub fn key(name: &str, directory: bool) -> String {
 // Owned by the metadata worker; both positive and negative lookups are cached.
 #[derive(Default)]
 pub struct IconCache {
-    entries: HashMap<String, Option<Pixels>>,
+    entries: HashMap<String, (std::time::Instant, Option<Pixels>)>,
     order: VecDeque<String>,
 }
 
 impl IconCache {
     pub fn get(&mut self, key: &str) -> Option<Pixels> {
-        if let Some(value) = self.entries.get(key) {
+        if let Some((loaded, value)) = self.entries.get(key) {
+            if loaded.elapsed() < std::time::Duration::from_secs(if value.is_some() { 60 } else { 5 }) {
             let value = value.clone();
             self.order.retain(|old| old != key);
             self.order.push_back(key.to_owned());
             return value;
+            }
         }
+        self.order.retain(|old| old != key);
+        self.entries.remove(key);
         let value = platform::extract(key).map(Arc::new);
         if self.entries.len() >= CACHE_LIMIT {
             if let Some(old) = self.order.pop_front() { self.entries.remove(&old); }
         }
-        self.entries.insert(key.to_owned(), value.clone());
+        self.entries.insert(key.to_owned(), (std::time::Instant::now(), value.clone()));
         self.order.push_back(key.to_owned());
         value
     }
@@ -43,17 +47,21 @@ impl IconCache {
     /// Cache an icon for one concrete filesystem object, not just its extension.
     pub fn get_path(&mut self, path: &str) -> Option<Pixels> {
         let cache_key = format!("path:{path}");
-        if let Some(value) = self.entries.get(&cache_key) {
+        if let Some((loaded, value)) = self.entries.get(&cache_key) {
+            if loaded.elapsed() < std::time::Duration::from_secs(if value.is_some() { 60 } else { 5 }) {
             let value = value.clone();
             self.order.retain(|old| old != &cache_key);
             self.order.push_back(cache_key);
             return value;
+            }
         }
+        self.order.retain(|old| old != &cache_key);
+        self.entries.remove(&cache_key);
         let value = platform::extract_path(path).map(Arc::new);
         if self.entries.len() >= CACHE_LIMIT {
             if let Some(old) = self.order.pop_front() { self.entries.remove(&old); }
         }
-        self.entries.insert(cache_key.clone(), value.clone());
+        self.entries.insert(cache_key.clone(), (std::time::Instant::now(), value.clone()));
         self.order.push_back(cache_key);
         value
     }
