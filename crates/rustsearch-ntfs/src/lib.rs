@@ -226,7 +226,6 @@ mod tests {
 mod windows;
 mod index;
 
-pub use self::{parse_usn_record_v3, parse_usn_record_v4, UsnExtent, UsnRecordV3, UsnRecordV4};
 
 pub use windows::{
     discover_volumes,
