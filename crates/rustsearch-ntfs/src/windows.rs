@@ -501,7 +501,7 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{discover_volumes, enumerate_mft, query_journal, read_journal_page};
+pub use win::{discover_volumes, enumerate_mft, enumerate_mft_page, query_journal, read_journal_page};
 
 #[cfg(not(windows))]
 pub fn discover_volumes() -> Result<Vec<NtfsVolume>, NtfsError> {
@@ -529,6 +529,15 @@ where
         next: checkpoint,
         completed: false,
     })
+}
+
+
+#[cfg(not(windows))]
+pub fn enumerate_mft_page(
+    _volume: &NtfsVolume,
+    checkpoint: EnumerationCheckpoint,
+) -> Result<(Vec<super::UsnRecordV2>, EnumerationCheckpoint, bool), NtfsError> {
+    Err(NtfsError::UnsupportedPlatform)
 }
 
 #[cfg(not(windows))]
