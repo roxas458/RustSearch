@@ -144,7 +144,25 @@ impl IndexStore {
             write.open_table(UNIFIED_CHECKPOINTS).map_err(db_error)?;
         }
         write.commit().map_err(db_error)?;
-        Ok(Self { db })
+        let store = Self { db };
+        let active = {
+            let read = store.db.begin_read().map_err(db_error)?;
+            let schema = read.open_table(SCHEMA).map_err(db_error)?;
+            let active = schema.get("active_unified").map_err(db_error)?.is_some();
+            active
+        };
+        if !active {
+            store.discard_legacy_migration()?;
+            store.prepare_legacy_migration()?;
+            store.validate_legacy_migration()?;
+            let write = store.db.begin_write().map_err(db_error)?;
+            {
+                let mut schema = write.open_table(SCHEMA).map_err(db_error)?;
+                schema.insert("active_unified", 1).map_err(db_error)?;
+            }
+            write.commit().map_err(db_error)?;
+        }
+        Ok(store)
     }
 
     /// Prepare a shadow snapshot on first startup. The legacy runtime remains
@@ -539,33 +557,8 @@ impl IndexStore {
     /// Store V3 records in a separate 128-bit namespace while the legacy V2
     /// database remains readable. This avoids truncating file identifiers.
     pub fn apply_v3_records(&self, volume_id: u64, records: &[UsnRecordV3]) -> io::Result<()> {
-        let write = self.db.begin_write().map_err(db_error)?;
-        {
-            let mut entries = write.open_table(ENTRIES_128).map_err(db_error)?;
-            for record in records {
-                let key = Self::key128(volume_id, record.file_reference_number);
-                if let Some(old) = entries.get(key.as_slice()).map_err(db_error)? {
-                    let old_bytes = old.value();
-                    if old_bytes.len() < 24 {
-                        return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated V3 index row"));
-                    }
-                    let old_usn = i64::from_le_bytes(old_bytes[16..24].try_into().unwrap());
-                    if record.usn <= old_usn { continue; }
-                }
-                let name = record.file_name.as_bytes();
-                let mut value = Vec::with_capacity(48 + name.len());
-                value.extend_from_slice(&record.parent_file_reference_number.to_le_bytes());
-                value.extend_from_slice(&record.usn.to_le_bytes());
-                value.extend_from_slice(&record.timestamp.to_le_bytes());
-                value.extend_from_slice(&record.reason.to_le_bytes());
-                value.extend_from_slice(&record.file_attributes.to_le_bytes());
-                value.extend_from_slice(&(name.len() as u32).to_le_bytes());
-                value.extend_from_slice(name);
-                entries.insert(key.as_slice(), value.as_slice()).map_err(db_error)?;
-            }
-        }
-        write.commit().map_err(db_error)?;
-        Ok(())
+        let records: Vec<_> = records.iter().map(|r| UnifiedEntry::from_v3(volume_id,r)).collect();
+        self.apply_unified_records(&records)
     }
 
     /// Persist V4 extent-change records separately: V4 carries no filename and
@@ -605,68 +598,7 @@ impl IndexStore {
     /// Atomically apply changes and persist the cursor. FRNs are volume-scoped.
     pub fn apply_usn_page(&self, volume_id: u64, records: &[UsnRecordV2],
         checkpoint: IndexCheckpoint) -> io::Result<()> {
-        let write = self.db.begin_write().map_err(db_error)?;
-        {
-            let mut entries = write.open_table(ENTRIES).map_err(db_error)?;
-            let mut names = write.open_table(NAMES).map_err(db_error)?;
-            let mut ngrams = write.open_table(NGRAMS).map_err(db_error)?;
-            let mut path_components = write.open_table(PATH_COMPONENTS).map_err(db_error)?;
-            let mut checkpoints = write.open_table(CHECKPOINTS).map_err(db_error)?;
-            for record in records {
-                // Ignore duplicate or out-of-order journal events. The checkpoint
-                // and entries advance atomically, so replayed USNs cannot roll data back.
-                let key = Self::key(volume_id, record.file_reference_number);
-                if let Some(existing) = entries.get(key.as_slice()).map_err(db_error)? {
-                    let current = Self::decode(volume_id, record.file_reference_number, existing.value())?;
-                    if record.usn <= current.usn { continue; }
-                }
-                // Keep the old row until the paired NEW_NAME record arrives.
-                if record.reason & RENAME_OLD_NAME != 0
-                    && record.reason & RENAME_NEW_NAME == 0
-                    && record.reason & FILE_DELETE == 0 { continue; }
-
-                if let Some(old) = entries.get(key.as_slice()).map_err(db_error)? {
-                    let old_entry = Self::decode(volume_id, record.file_reference_number, old.value())?;
-                    let old_name_key = Self::name_key(&old_entry.name, volume_id, record.file_reference_number);
-                    names.remove(old_name_key.as_slice()).map_err(db_error)?;
-                    let old_component_key = Self::component_key(&old_entry.name, volume_id, record.file_reference_number);
-                    path_components.remove(old_component_key.as_slice()).map_err(db_error)?;
-                    for gram in Self::grams(&old_entry.name) {
-                        let gram_key = Self::gram_key(&gram, volume_id, record.file_reference_number);
-                        ngrams.remove(gram_key.as_slice()).map_err(db_error)?;
-                    }
-                }
-                if record.reason & FILE_DELETE != 0 {
-                    entries.remove(key.as_slice()).map_err(db_error)?;
-                    continue;
-                }
-
-                let entry = IndexedEntry {
-                    volume_id, file_reference_number: record.file_reference_number,
-                    parent_file_reference_number: record.parent_file_reference_number,
-                    usn: record.usn, reason: record.reason,
-                    file_attributes: record.file_attributes, name: record.file_name.clone(), path: String::new(),
-                };
-                let encoded = Self::encode(&entry)?;
-                let name_key = Self::name_key(&entry.name, volume_id, entry.file_reference_number);
-                entries.insert(key.as_slice(), encoded.as_slice()).map_err(db_error)?;
-                names.insert(name_key.as_slice(), &[][..]).map_err(db_error)?;
-                let component_key = Self::component_key(&entry.name, volume_id, entry.file_reference_number);
-                path_components.insert(component_key.as_slice(), &[][..]).map_err(db_error)?;
-                for gram in Self::grams(&entry.name) {
-                    let gram_key = Self::gram_key(&gram, volume_id, entry.file_reference_number);
-                    ngrams.insert(gram_key.as_slice(), &[][..]).map_err(db_error)?;
-                }
-            }
-            let mut bytes = Vec::with_capacity(25);
-            bytes.extend_from_slice(&checkpoint.journal_id.to_le_bytes());
-            bytes.extend_from_slice(&checkpoint.last_usn.to_le_bytes());
-            bytes.extend_from_slice(&checkpoint.next_file_reference_number.to_le_bytes());
-            bytes.push(u8::from(checkpoint.mft_complete));
-            checkpoints.insert(volume_id.to_be_bytes().as_slice(), bytes.as_slice()).map_err(db_error)?;
-        }
-        write.commit().map_err(db_error)?;
-        Ok(())
+        self.apply_unified_v2_page(volume_id, records, checkpoint)
     }
 
     pub fn unified_checkpoint(&self, volume_id: u64) -> io::Result<Option<IndexCheckpoint>> {
@@ -688,59 +620,51 @@ impl IndexStore {
     }
 
     pub fn checkpoint(&self, volume_id: u64) -> io::Result<Option<IndexCheckpoint>> {
-        let read = self.db.begin_read().map_err(db_error)?;
-        let table = read.open_table(CHECKPOINTS).map_err(db_error)?;
-        let Some(value) = table.get(volume_id.to_be_bytes().as_slice()).map_err(db_error)? else {
-            return Ok(None);
-        };
-        let bytes = value.value();
-        if bytes.len() != 25 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid checkpoint"));
-        }
-        Ok(Some(IndexCheckpoint {
-            journal_id: u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
-            last_usn: i64::from_le_bytes(bytes[8..16].try_into().unwrap()),
-            next_file_reference_number: u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
-            mft_complete: bytes[24] != 0,
-        }))
+        self.unified_checkpoint(volume_id)
     }
 
     /// Remove one volume's rows before a required full rebuild.
     pub fn clear_volume(&self, volume_id: u64) -> io::Result<()> {
         let write = self.db.begin_write().map_err(db_error)?;
         {
-            let mut entries = write.open_table(ENTRIES).map_err(db_error)?;
-            let mut names = write.open_table(NAMES).map_err(db_error)?;
-            let mut ngrams = write.open_table(NGRAMS).map_err(db_error)?;
-            let mut path_components = write.open_table(PATH_COMPONENTS).map_err(db_error)?;
-            let mut checkpoints = write.open_table(CHECKPOINTS).map_err(db_error)?;
-            let mut lower = volume_id.to_be_bytes().to_vec();
-            lower.extend_from_slice(&0u64.to_be_bytes());
-            let mut upper = volume_id.to_be_bytes().to_vec();
-            upper.extend_from_slice(&u64::MAX.to_be_bytes());
-            let mut remove = Vec::new();
-            for item in entries.range(lower.as_slice()..=upper.as_slice()).map_err(db_error)? {
-                let (key, value) = item.map_err(db_error)?;
-                if key.value().len() != 16 { continue; }
-                let frn = u64::from_be_bytes(key.value()[8..16].try_into().unwrap());
-                let entry = Self::decode(volume_id, frn, value.value())?;
-                remove.push((key.value().to_vec(), Self::name_key(&entry.name, volume_id, frn)));
-            }
-            for (entry_key, name_key) in remove {
-                let frn = u64::from_be_bytes(entry_key[8..16].try_into().unwrap());
-                if let Some(value) = entries.get(entry_key.as_slice()).map_err(db_error)? {
-                    let old = Self::decode(volume_id, frn, value.value())?;
-                    let component_key = Self::component_key(&old.name, volume_id, frn);
-                    path_components.remove(component_key.as_slice()).map_err(db_error)?;
-                    for gram in Self::grams(&old.name) {
-                        let gram_key = Self::gram_key(&gram, volume_id, frn);
-                        ngrams.remove(gram_key.as_slice()).map_err(db_error)?;
+            let mut entries = write.open_table(MIGRATED).map_err(db_error)?;
+            let mut names = write.open_table(MIGRATED_NAMES).map_err(db_error)?;
+            let mut grams = write.open_table(MIGRATED_GRAMS).map_err(db_error)?;
+            let mut parents = write.open_table(UNIFIED_PARENTS).map_err(db_error)?;
+            let mut tombstones = write.open_table(UNIFIED_TOMBSTONES).map_err(db_error)?;
+            let lower = Self::key128(volume_id, 0);
+            let upper = Self::key128(volume_id, u128::MAX);
+            loop {
+                let batch = entries.range(lower.as_slice()..=upper.as_slice()).map_err(db_error)?
+                    .take(4096).map(|item| item.map(|(k,v)| (k.value().to_vec(),v.value().to_vec())).map_err(db_error))
+                    .collect::<io::Result<Vec<_>>>()?;
+                if batch.is_empty() { break; }
+                for (key,row) in batch {
+                    let frn = u128::from_be_bytes(key[8..].try_into().unwrap());
+                    let entry = UnifiedEntry::decode(volume_id,frn,&row)?;
+                    let posting = |name: &str| {
+                        let mut p = name.to_lowercase().into_bytes();
+                        p.push(0); p.extend_from_slice(&key); p
+                    };
+                    names.remove(posting(&entry.name).as_slice()).map_err(db_error)?;
+                    for gram in Self::grams(&entry.name) {
+                        grams.remove(posting(&gram).as_slice()).map_err(db_error)?;
                     }
+                    let mut parent = Self::key128(volume_id,entry.parent_file_reference_number).to_vec();
+                    parent.extend_from_slice(&frn.to_be_bytes());
+                    parents.remove(parent.as_slice()).map_err(db_error)?;
+                    entries.remove(key.as_slice()).map_err(db_error)?;
                 }
-                entries.remove(entry_key.as_slice()).map_err(db_error)?;
-                names.remove(name_key.as_slice()).map_err(db_error)?;
             }
-            checkpoints.remove(volume_id.to_be_bytes().as_slice()).map_err(db_error)?;
+            loop {
+                let batch = tombstones.range(lower.as_slice()..=upper.as_slice()).map_err(db_error)?
+                    .take(4096).map(|item| item.map(|(k,_)| k.value().to_vec()).map_err(db_error))
+                    .collect::<io::Result<Vec<_>>>()?;
+                if batch.is_empty() { break; }
+                for key in batch { tombstones.remove(key.as_slice()).map_err(db_error)?; }
+            }
+            let mut cursors = write.open_table(UNIFIED_CHECKPOINTS).map_err(db_error)?;
+            cursors.remove(volume_id.to_be_bytes().as_slice()).map_err(db_error)?;
         }
         write.commit().map_err(db_error)?;
         Ok(())
@@ -770,69 +694,15 @@ impl IndexStore {
     /// contain a path separator use a bounded-memory scan and resolve paths
     /// lazily from parent FRNs.
     pub fn search(&self, query: &str, limit: usize) -> io::Result<Vec<IndexedEntry>> {
-        let raw = query.trim().replace('/', "\\");
-        let (mode, query) = if let Some(value) = raw.strip_prefix("path:") {
-            ("path", value.to_lowercase())
-        } else if let Some(value) = raw.strip_prefix("contains:") {
-            ("contains", value.to_lowercase())
-        } else if let Some(value) = raw.strip_prefix("name:") {
-            ("prefix", value.to_lowercase())
-        } else {
-            (if raw.contains('\\') { "path" } else { "prefix" }, raw.to_lowercase())
-        };
-        if query.is_empty() || limit == 0 { return Ok(Vec::new()); }
-
-        let read = self.db.begin_read().map_err(db_error)?;
-        let names = read.open_table(NAMES).map_err(db_error)?;
-        let ngrams = read.open_table(NGRAMS).map_err(db_error)?;
-        let path_components = read.open_table(PATH_COMPONENTS).map_err(db_error)?;
-        let entries = read.open_table(ENTRIES).map_err(db_error)?;
-        let mut results = Vec::with_capacity(limit.min(256));
-
-        let lower = query.as_bytes().to_vec();
-        let mut upper = query.as_bytes().to_vec();
-        upper.push(0xff);
-
-        if mode == "prefix" {
-            for item in names.range(lower.as_slice()..upper.as_slice()).map_err(db_error)? {
-                let (name_key, _) = item.map_err(db_error)?;
-                if let Some(entry) = Self::entry_from_name_key(&entries, name_key.value())? {
-                    results.push(entry);
-                    if results.len() >= limit { break; }
-                }
-            }
-        } else if mode == "contains" && query.chars().count() >= 3 {
-            if let Some(gram) = Self::grams(&query).first() {
-                let mut lower_gram = gram.as_bytes().to_vec();
-                lower_gram.push(0);
-                let mut upper_gram = lower_gram.clone();
-                upper_gram.push(0xff);
-                for item in ngrams.range(lower_gram.as_slice()..upper_gram.as_slice()).map_err(db_error)? {
-                    let (gram_key, _) = item.map_err(db_error)?;
-                    if let Some(entry) = Self::entry_from_gram_key(&entries, gram_key.value())? {
-                        if entry.name.to_lowercase().contains(&query) { results.push(entry); }
-                        if results.len() >= limit { break; }
-                    }
-                }
-            }
-        } else {
-            // Preserve complete substring semantics, including descendants.
-            for item in names.iter().map_err(db_error)? {
-                let (key, _) = item.map_err(db_error)?;
-                if let Some(entry) = Self::entry_from_name_key(&entries, key.value())? {
-                    let matched = if mode == "contains" {
-                        entry.name.to_lowercase().contains(&query)
-                    } else {
-                        entry.path.to_lowercase().contains(&query)
-                    };
-                    if matched {
-                        results.push(entry);
-                        if results.len() >= limit { break; }
-                    }
-                }
-            }
-        }
-        Ok(results)
+        self.search_unified(query, limit)?.into_iter().map(|(entry, path)| {
+            Ok(IndexedEntry {
+                volume_id: entry.volume_id,
+                file_reference_number: u64::try_from(entry.file_reference_number).map_err(db_error)?,
+                parent_file_reference_number: u64::try_from(entry.parent_file_reference_number).map_err(db_error)?,
+                usn: entry.usn, reason: entry.reason, file_attributes: entry.file_attributes,
+                name: entry.name, path,
+            })
+        }).collect()
     }
 
     fn entry_from_gram_key(
