@@ -155,6 +155,13 @@ impl eframe::App for RustSearchApp {
     }
 }
 
+fn volume_key(volume: &rustsearch_ntfs::NtfsVolume) -> u64 {
+    // The NTFS serial is not guaranteed globally unique. Mix in the drive
+    // letter so simultaneously mounted volumes cannot overwrite each other's
+    // FRN/checkpoint namespace.
+    ((volume.serial_number as u64) << 8) | volume.drive.as_bytes().first().copied().unwrap_or(0) as u64
+}
+
 fn database_path() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -164,7 +171,7 @@ fn database_path() -> PathBuf {
 
 fn sync_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
     events: &mpsc::Sender<UiEvent>) {
-    let volume_id = volume.serial_number as u64;
+    let volume_id = volume_key(volume);
     let send = |message: String| { let _ = events.send(UiEvent::Status(message)); };
     let journal = match query_journal(volume) {
         Ok(journal) => journal,
@@ -273,7 +280,7 @@ fn run_indexing(index: Arc<IndexStore>, events: mpsc::Sender<UiEvent>) {
             return;
         }
     };
-    let roots = volumes.iter().map(|volume| (volume.serial_number as u64, volume.drive.clone())).collect();
+    let roots = volumes.iter().map(|volume| (volume_key(volume), volume.drive.clone())).collect();
     let _ = events.send(UiEvent::Volumes(roots));
     if volumes.is_empty() {
         let _ = events.send(UiEvent::Status("No accessible fixed NTFS volumes found.".into()));
