@@ -28,6 +28,7 @@ struct RustSearchApp {
     event_rx: mpsc::Receiver<UiEvent>,
     pending_search: Option<Instant>,
     last_submitted_query: String,
+    volume_roots: HashMap<u64, String>,
 }
 
 impl RustSearchApp {
@@ -40,6 +41,7 @@ impl RustSearchApp {
             event_rx,
             pending_search: None,
             last_submitted_query: String::new(),
+            volume_roots: HashMap::new(),
         }
     }
 }
@@ -114,12 +116,24 @@ impl eframe::App for RustSearchApp {
                         ui.strong("Path");
                         ui.strong("Volume");
                         ui.strong("File reference");
+                        ui.strong("Open");
                         ui.end_row();
                         for entry in &self.results {
                             ui.label(&entry.name);
                             ui.label(&entry.path);
                             ui.label(format!("{:08X}", entry.volume_id));
                             ui.label(format!("{:X}", entry.file_reference_number));
+                            let root = self.volume_roots.get(&entry.volume_id).cloned().unwrap_or_default();
+                            let full_path = format!("{}\\{}", root.trim_end_matches('\\'), entry.path);
+                            if ui.small_button("Open").clicked() && !root.is_empty() {
+                                if entry.file_attributes & 0x10 != 0 {
+                                    let _ = Command::new("explorer.exe").arg(&full_path).spawn();
+                                } else {
+                                    let _ = Command::new("explorer.exe")
+                                        .arg(format!("/select,{}", full_path))
+                                        .spawn();
+                                }
+                            }
                             ui.end_row();
                         }
                     });
@@ -259,6 +273,8 @@ fn run_indexing(index: Arc<IndexStore>, events: mpsc::Sender<UiEvent>) {
             return;
         }
     };
+    let roots = volumes.iter().map(|volume| (volume.serial_number as u64, volume.drive.clone())).collect();
+    let _ = events.send(UiEvent::Volumes(roots));
     if volumes.is_empty() {
         let _ = events.send(UiEvent::Status("No accessible fixed NTFS volumes found.".into()));
         return;
