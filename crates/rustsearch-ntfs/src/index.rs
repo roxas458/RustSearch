@@ -157,6 +157,35 @@ impl IndexStore {
         }))
     }
 
+    /// Remove one volume's rows before a required full rebuild.
+    pub fn clear_volume(&self, volume_id: u64) -> io::Result<()> {
+        let write = self.db.begin_write().map_err(db_error)?;
+        {
+            let mut entries = write.open_table(ENTRIES).map_err(db_error)?;
+            let mut names = write.open_table(NAMES).map_err(db_error)?;
+            let mut checkpoints = write.open_table(CHECKPOINTS).map_err(db_error)?;
+            let mut lower = volume_id.to_be_bytes().to_vec();
+            lower.extend_from_slice(&0u64.to_be_bytes());
+            let mut upper = volume_id.to_be_bytes().to_vec();
+            upper.extend_from_slice(&u64::MAX.to_be_bytes());
+            let mut remove = Vec::new();
+            for item in entries.range(lower.as_slice()..=upper.as_slice()).map_err(db_error)? {
+                let (key, value) = item.map_err(db_error)?;
+                if key.value().len() != 16 { continue; }
+                let frn = u64::from_be_bytes(key.value()[8..16].try_into().unwrap());
+                let entry = Self::decode(volume_id, frn, value.value())?;
+                remove.push((key.value().to_vec(), Self::name_key(&entry.name, volume_id, frn)));
+            }
+            for (entry_key, name_key) in remove {
+                entries.remove(entry_key.as_slice()).map_err(db_error)?;
+                names.remove(name_key.as_slice()).map_err(db_error)?;
+            }
+            checkpoints.remove(volume_id.to_be_bytes().as_slice()).map_err(db_error)?;
+        }
+        write.commit().map_err(db_error)?;
+        Ok(())
+    }
+
     /// Decide whether a saved USN cursor can be replayed safely.
     pub fn journal_state(&self, volume_id: u64, journal: UsnJournalInfo) -> io::Result<JournalState> {
         let Some(saved) = self.checkpoint(volume_id)? else {
