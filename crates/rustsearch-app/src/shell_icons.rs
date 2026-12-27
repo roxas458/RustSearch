@@ -75,7 +75,7 @@ mod platform {
         Graphics::Gdi::{CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
             SelectObject, BITMAPINFO, BI_RGB, DIB_RGB_COLORS},
         UI::{Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_SYSICONINDEX, SHGFI_SMALLICON,
-            SHGFI_USEFILEATTRIBUTES, SHGFI_ICON}, WindowsAndMessaging::{DestroyIcon, DrawIconEx, DI_NORMAL, HICON}},
+            SHGFI_USEFILEATTRIBUTES, ExtractIconExW}, WindowsAndMessaging::{DestroyIcon, DrawIconEx, DI_NORMAL, HICON}},
     };
 
     #[link(name = "comctl32")]
@@ -106,14 +106,17 @@ mod platform {
 
     pub fn extract_path(path: &str) -> Option<Vec<u8>> {
         use std::os::windows::ffi::OsStrExt;
+        let extension = std::path::Path::new(path).extension()?.to_str()?;
+        if !extension.eq_ignore_ascii_case("exe") && !extension.eq_ignore_ascii_case("ico") {
+            return None;
+        }
         let wide: Vec<u16> = std::ffi::OsStr::new(path).encode_wide().chain(Some(0)).collect();
         unsafe {
-            let mut info: SHFILEINFOW = zeroed();
-            let result = SHGetFileInfoW(wide.as_ptr(), 0, &mut info,
-                size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | SHGFI_SMALLICON);
-            if result == 0 || info.hIcon.is_null() { return None; }
-            let pixels = render(info.hIcon);
-            DestroyIcon(info.hIcon);
+            // Extract resources directly rather than invoking per-file Shell handlers.
+            let mut icon: HICON = null_mut();
+            let count = ExtractIconExW(wide.as_ptr(), 0, null_mut(), &mut icon, 1);
+            let pixels = if count == 1 && !icon.is_null() { render(icon) } else { None };
+            if !icon.is_null() { DestroyIcon(icon); }
             pixels
         }
     }
