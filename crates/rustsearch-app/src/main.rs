@@ -346,7 +346,8 @@ fn monitor_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
                 if let Err(error) = index.apply_usn_page(volume_id, &records, checkpoint) {
                     send(format!("{}: live index update failed ({error})", volume.drive));
                 } else {
-                    send(format!("{}: index live • {} change records", volume.drive, records.len()));\n                    let _ = events.send(UiEvent::IndexChanged);
+                    send(format!("{}: index live • {} change records", volume.drive, records.len()));
+                    let _ = events.send(UiEvent::IndexChanged);
                 }
             }
             Ok(_) => {}
