@@ -29,6 +29,7 @@ enum UiEvent {
     SearchError(u64, String),
     Volumes(HashMap<u64, String>),
     Status(String),
+    IndexOpenFailed(String),
     IndexChanged,
     IndexCount(u64),
     IndexProgress(String, u64, bool),
@@ -139,6 +140,12 @@ impl eframe::App for RustSearchApp {
                 },
                 UiEvent::IndexCount(count) => self.index_count = Some(count),
                 UiEvent::Status(status) => self.status = status,
+                UiEvent::IndexOpenFailed(error) => {
+                    self.generation.fetch_add(1, Ordering::AcqRel);
+                    self.search_pending = false;
+                    self.pending_search = None;
+                    self.status = error;
+                },
                 UiEvent::IndexProgress(drive, count, complete) => { self.progress.insert(drive, (count, complete)); },
                 UiEvent::TrayShow => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -221,6 +228,7 @@ impl eframe::App for RustSearchApp {
                         Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
                             self.search_pending = false;
                             self.pending_search = None;
+                            self.status = "Search worker unavailable. Restart RustSearch.".into();
                         }
                     }
                 } else {
@@ -886,7 +894,7 @@ fn run_app() -> eframe::Result<()> {
     match ensure_elevated() {
         Ok(true) => return Ok(()),
         Ok(false) => {},
-        Err(message) => { eprintln!("{message}"); return Ok(()); }
+        Err(message) => { return Err(eframe::Error::AppCreation(Box::new(std::io::Error::new(std::io::ErrorKind::PermissionDenied, message)))); }
     }
 
     // Keep parallel page parsing bounded so indexing does not monopolize CPUs.
@@ -907,9 +915,9 @@ fn run_app() -> eframe::Result<()> {
     let _ = event_tx.send(UiEvent::Status("Opening index database…".into()));
     let initializer = thread::spawn(move || {
         let result = IndexStore::open(&path).map(Arc::new).map_err(|error| format!("Cannot open RustSearch index: {error}"));
-        let message = match &result { Ok(_) => "Index database ready.".to_owned(), Err(error) => error.clone() };
+        let event = match &result { Ok(_) => UiEvent::Status("Index database ready.".into()), Err(error) => UiEvent::IndexOpenFailed(error.clone()) };
         let _ = init_index.set(result);
-        let _ = init_events.send(UiEvent::Status(message));
+        let _ = init_events.send(event);
     });
     let search_generation = Arc::clone(&generation);
     let metadata_generation = Arc::clone(&generation);
@@ -976,7 +984,12 @@ fn run_app() -> eframe::Result<()> {
         if com_initialized { unsafe { windows_sys::Win32::System::Com::CoUninitialize(); } }
     });
     let search_worker = thread::spawn(move || {
-        let Some(search_index) = wait_for_index(&search_index, &search_shutdown) else { return; };
+        let Some(search_index) = wait_for_index(&search_index, &search_shutdown) else {
+            // Drop the receiver before notifying the UI, so no request can remain queued.
+            drop(command_rx);
+            let _ = search_events.send(UiEvent::IndexOpenFailed("Index unavailable. Close other RustSearch instances and restart the application.".into()));
+            return;
+        };
         while !search_shutdown.load(Ordering::Acquire) {
             let command = match command_rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(command) => command,
