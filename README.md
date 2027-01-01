@@ -62,13 +62,12 @@ The search box is for names and paths, not file contents. A directory's own size
 Use a recent stable Rust toolchain with the MSVC target and the Windows SDK.
 
 ```powershell
-cargo fmt --all -- --check
 cargo check --workspace --all-targets
 cargo test --workspace
 cargo build -p rustsearch-app --release
 ```
 
-The manual GitHub Actions workflow runs workspace checking, regression tests, a release build, and uploads the Windows executable:
+The manual GitHub Actions workflow checks the workspace, runs regression tests, builds the release executable, then uploads the executable, a ZIP package, and a SHA-256 checksum:
 
 [Run Windows validation](https://github.com/roxas458/RustSearch/actions/workflows/validation.yml)
 
