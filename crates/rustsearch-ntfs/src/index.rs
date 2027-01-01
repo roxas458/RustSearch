@@ -623,11 +623,20 @@ impl IndexStore {
         let entries = read.open_table(MIGRATED).map_err(db_error)?;
         let names = read.open_table(MIGRATED_NAMES).map_err(db_error)?;
         let mut results = Vec::with_capacity(limit.min(256));
-        let (mode, needle) = if let Some(q) = query.strip_prefix("contains:") { (1, q) }
+        let (mode, raw_needle) = if let Some(q) = query.strip_prefix("contains:") { (1, q) }
             else if let Some(q) = query.strip_prefix("path:") { (2, q) }
             else if let Some(q) = query.strip_prefix("name:") { (0, q) }
             else if query.contains('\\') { (2, query.as_str()) }
             else { (1, query.as_str()) };
+        // Stored paths are volume-relative. Normalize absolute drive paths,
+        // so e.g. C:\Users\Public also matches Users\Public.
+        let needle = if mode == 2 {
+            let path = raw_needle.trim_start_matches('\\');
+            let path = if path.as_bytes().get(1) == Some(&b':') { &path[2..] } else { path };
+            path.trim_matches('\\')
+        } else {
+            raw_needle
+        };
         if needle.is_empty() && !query.is_empty() { return Ok(results); }
         // Explicit scoped queries use the parent index rather than scanning names.
         // Syntax: subtree:<volume-id>:<decimal-frn>:<relative-path>
@@ -1104,6 +1113,10 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert!(results.iter().any(|entry| entry.name == "Documents" && entry.path == "Users\\Documents"));
         assert!(results.iter().any(|entry| entry.name == "Report.pdf" && entry.path == "Users\\Documents\\Report.pdf"));
+        let absolute = index.search(r"path:C:\Users\Documents", 10).unwrap();
+        assert_eq!(absolute.len(), 2);
+        let rooted = index.search(r"path:\Users\Documents", 10).unwrap();
+        assert_eq!(rooted.len(), 2);
         drop(index);
         let _ = fs::remove_file(path);
     }
