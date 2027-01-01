@@ -17,9 +17,12 @@ All notable changes to RustSearch are recorded here.
 - Reused a single 1 MiB buffer across MFT pages to avoid repeated large allocations during initial indexing.
 - Exposed the reusable MFT page-buffer API to keep the existing background indexing buffer alive across MFT and journal reads.
 - Added discovery for removable drive-letter NTFS volumes.
+- Reused the initial scan buffer across MFT pages and USN journal reads.
+- Added executable version metadata to Windows resources and a ZIP/SHA-256 package to the manual validation workflow.
 - Merged incremental metadata updates so already-loaded file details do not disappear between worker notifications.
 - Improved error reporting for database-directory creation, UAC refusal, and duplicate application instances.
 - Removed the potentially incorrect root-level metadata fallback so partial paths cannot display metadata for an unrelated file.
+- Corrected the shared directory-path resolver to reject missing parents, cycles, and excessive depth instead of returning partial paths.
 
 ### Documentation
 - Updated the feature list and search examples to reflect the current implementation.
