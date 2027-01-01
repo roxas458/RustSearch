@@ -870,10 +870,13 @@ impl IndexStore {
                 }
                 parent = *next_parent;
             }
-            if !resolved { continue; }
-            parts.reverse();
-            let path = parts.join("\\");
-            if mode == 2 && !path.to_lowercase().contains(needle) { continue; }
+            let path = if resolved {
+                parts.reverse();
+                parts.join("\\")
+            } else {
+                String::new()
+            };
+            if mode == 2 && (path.is_empty() || !path.to_lowercase().contains(needle)) { continue; }
             results.push((entry, path));
             if results.len() >= limit { break; }
         }
