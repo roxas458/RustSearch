@@ -23,4 +23,4 @@ All notable changes to RustSearch are recorded here.
 
 ### Documentation
 - Updated the feature list and search examples to reflect the current implementation.
-- Documented current limitations, including fixed drive-letter NTFS volumes, the 500-result cap, and the absence of content search and an installer.
+- Documented current limitations, including drive-letter NTFS volume support, the 500-result cap, and the absence of content search and an installer.
