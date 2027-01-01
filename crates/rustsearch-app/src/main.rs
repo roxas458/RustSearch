@@ -1019,8 +1019,10 @@ fn acquire_instance() -> Option<InstanceGuard> {
     #[link(name = "kernel32")]
     extern "system" {
         fn CreateMutexW(attributes: *const std::ffi::c_void, owner: i32, name: *const u16) -> *mut std::ffi::c_void;
+        fn SetLastError(error: u32);
     }
     let name: Vec<u16> = "Local\\RustSearch-Instance".encode_utf16().chain(Some(0)).collect();
+    unsafe { SetLastError(0); }
     let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
     let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
     if !handle.is_null() && error != 183 { return Some(InstanceGuard(handle)); }
