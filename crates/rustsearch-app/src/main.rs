@@ -1140,7 +1140,11 @@ fn run_app() -> eframe::Result<()> {
                 if metadata_shutdown.load(Ordering::Acquire) || metadata_generation.load(Ordering::Acquire) != id { break; }
                 let key = entry_key(entry);
                 let Some(root) = roots.get(&entry.volume_id) else { continue; };
-                let path = format!("{}\\{}", root.trim_end_matches('\\'), entry.path.trim_start_matches('\\'));
+                let path = if entry.path.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}\\{}", root.trim_end_matches('\\'), entry.path.trim_start_matches('\\'))
+                };
                 let kind = file_kind_key(entry);
                 let icon_key = icon_cache_key(entry, &path);
                 if icons.len() < shell_icons::CACHE_LIMIT && !icons.contains_key(&icon_key) {
