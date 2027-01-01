@@ -3,7 +3,7 @@ mod shell_icons;
 mod branding;
 use eframe::egui;
 use rustsearch_ntfs::{
-    discover_volumes, enumerate_mft_page, query_journal, read_journal_page,
+    discover_volumes, enumerate_mft_page_with_buffer, query_journal, read_journal_page,
     IndexCheckpoint, IndexStore, IndexedEntry,
 };
 use std::collections::HashMap;
@@ -781,7 +781,7 @@ fn sync_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
         let slice_started = Instant::now();
         loop {
             if shutdown.load(Ordering::Acquire) { return; }
-            match enumerate_mft_page(volume, cursor) {
+            match enumerate_mft_page_with_buffer(volume, cursor, buffer) {
                 Ok((records, next, page_completed)) => {
                     checkpoint.next_file_reference_number = next.next_file_reference_number;
                     checkpoint.mft_complete = page_completed;
