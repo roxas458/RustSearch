@@ -125,6 +125,17 @@ pub struct IndexStore { db: Database }
 
 impl IndexStore {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        Self::open_with_progress(path, |_, _, _| {})
+    }
+
+    /// Open the database and report long-running migration/finalization stages.
+    /// Counts are updated every 10,000 rows so the UI can stay responsive without
+    /// adding per-record overhead to the migration transaction.
+    pub fn open_with_progress(
+        path: impl AsRef<Path>,
+        mut progress: impl FnMut(&str, u64, u64),
+    ) -> io::Result<Self> {
+        progress("Opening database", 0, 0);
         let db = Database::create(path).map_err(db_error)?;
         let write = db.begin_write().map_err(db_error)?;
         {
@@ -141,6 +152,7 @@ impl IndexStore {
         }
         write.commit().map_err(db_error)?;
         let mut store = Self { db };
+        progress("Preparing database tables", 0, 0);
         let active = {
             let read = store.db.begin_read().map_err(db_error)?;
             let schema = read.open_table(SCHEMA).map_err(db_error)?;
@@ -148,9 +160,11 @@ impl IndexStore {
             active
         };
         if !active {
+            progress("Preparing existing index", 0, 0);
             store.discard_legacy_migration()?;
-            store.prepare_legacy_migration()?;
-            store.validate_legacy_migration()?;
+            store.prepare_legacy_migration_with_progress(&mut progress)?;
+            progress("Verifying existing index", 0, 0);
+            store.validate_legacy_migration_with_progress(&mut progress)?;
             // Ensure empty databases also have all runtime tables after snapshot reset.
             let initialize = store.db.begin_write().map_err(db_error)?;
             {
@@ -165,9 +179,11 @@ impl IndexStore {
             }
             write.commit().map_err(db_error)?;
         }
+        progress("Finalizing index storage", 0, 0);
         if store.cleanup_obsolete_secondary_tables()? {
             store.db.compact().map_err(db_error)?;
         }
+        progress("Index ready", 1, 1);
         Ok(store)
     }
 
@@ -248,6 +264,13 @@ impl IndexStore {
     /// Prepare a consistent shadow copy of the legacy V2 index.
     /// The active tables and journal checkpoints are never modified.
     pub fn prepare_legacy_migration(&self) -> io::Result<u64> {
+        self.prepare_legacy_migration_with_progress(&mut |_, _, _| {})
+    }
+
+    fn prepare_legacy_migration_with_progress<F>(&self, progress: &mut F) -> io::Result<u64>
+    where
+        F: FnMut(&str, u64, u64),
+    {
         let write = self.db.begin_write().map_err(db_error)?;
         let mut count = 0u64;
         {
@@ -257,6 +280,7 @@ impl IndexStore {
             let mut grams = write.open_table(MIGRATED_GRAMS).map_err(db_error)?;
             let mut parents = write.open_table(UNIFIED_PARENTS).map_err(db_error)?;
             let mut schema = write.open_table(SCHEMA).map_err(db_error)?;
+            let total = legacy.len().map_err(db_error)?;
             // A shadow snapshot is prepared only once; it is not the live index.
             if schema.get("legacy_snapshot_version").map_err(db_error)?.is_some() {
                 return Err(io::Error::new(io::ErrorKind::AlreadyExists, "migration snapshot already exists"));
@@ -294,7 +318,9 @@ impl IndexStore {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "migration row mismatch"));
                 }
                 count += 1;
+                if count % 10_000 == 0 { progress("Copying existing index", count, total); }
             }
+            progress("Copying existing index", count, total);
             if target.len().map_err(db_error)? != count || names.len().map_err(db_error)? != count {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "migration count mismatch"));
             }
@@ -791,6 +817,13 @@ impl IndexStore {
     /// Verify the shadow snapshot against the current legacy source.
     /// A changed source invalidates the snapshot; this does not activate it.
     pub fn validate_legacy_migration(&self) -> io::Result<u64> {
+        self.validate_legacy_migration_with_progress(&mut |_, _, _| {})
+    }
+
+    fn validate_legacy_migration_with_progress<F>(&self, progress: &mut F) -> io::Result<u64>
+    where
+        F: FnMut(&str, u64, u64),
+    {
         let read = self.db.begin_read().map_err(db_error)?;
         let schema = read.open_table(SCHEMA).map_err(db_error)?;
         let expected = schema.get("legacy_snapshot_count").map_err(db_error)?
@@ -799,10 +832,12 @@ impl IndexStore {
         let target = read.open_table(MIGRATED).map_err(db_error)?;
         let names = read.open_table(MIGRATED_NAMES).map_err(db_error)?;
         let grams = read.open_table(MIGRATED_GRAMS).map_err(db_error)?;
-        if legacy.len().map_err(db_error)? != expected || target.len().map_err(db_error)? != expected || names.len().map_err(db_error)? != expected {
+        let total = legacy.len().map_err(db_error)?;
+        if total != expected || target.len().map_err(db_error)? != expected || names.len().map_err(db_error)? != expected {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "migration count mismatch"));
         }
         let mut gram_count = 0u64;
+        let mut processed = 0u64;
         for item in legacy.iter().map_err(db_error)? {
             let (key, value) = item.map_err(db_error)?;
             let k = key.value();
@@ -833,7 +868,10 @@ impl IndexStore {
                 }
                 gram_count += 1;
             }
+            processed += 1;
+            if processed % 10_000 == 0 { progress("Verifying existing index", processed, total); }
         }
+        progress("Verifying existing index", processed, total);
         if grams.len().map_err(db_error)? != gram_count {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected gram postings"));
         }
