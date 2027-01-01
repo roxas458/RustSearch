@@ -271,59 +271,94 @@ impl IndexStore {
     where
         F: FnMut(&str, u64, u64),
     {
-        let write = self.db.begin_write().map_err(db_error)?;
+        const BATCH_SIZE: usize = 5_000;
+        let total = {
+            let read = self.db.begin_read().map_err(db_error)?;
+            let legacy = read.open_table(ENTRIES).map_err(db_error)?;
+            legacy.len().map_err(db_error)?
+        };
+        let mut last_key: Option<Vec<u8>> = None;
         let mut count = 0u64;
-        {
-            let legacy = write.open_table(ENTRIES).map_err(db_error)?;
-            let mut target = write.open_table(MIGRATED).map_err(db_error)?;
-            let mut names = write.open_table(MIGRATED_NAMES).map_err(db_error)?;
-            let mut grams = write.open_table(MIGRATED_GRAMS).map_err(db_error)?;
-            let mut parents = write.open_table(UNIFIED_PARENTS).map_err(db_error)?;
-            let mut schema = write.open_table(SCHEMA).map_err(db_error)?;
-            let total = legacy.len().map_err(db_error)?;
-            // A shadow snapshot is prepared only once; it is not the live index.
-            if schema.get("legacy_snapshot_version").map_err(db_error)?.is_some() {
-                return Err(io::Error::new(io::ErrorKind::AlreadyExists, "migration snapshot already exists"));
-            }
-            for item in legacy.iter().map_err(db_error)? {
-                let (key, value) = item.map_err(db_error)?;
-                let k = key.value();
-                if k.len() != 16 {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid legacy key"));
+
+        // Commit bounded batches rather than retaining millions of secondary
+        // index mutations in one long-lived redb write transaction. If the
+        // process exits mid-migration, startup discards this staging snapshot
+        // and safely rebuilds it from the untouched legacy table.
+        loop {
+            let write = self.db.begin_write().map_err(db_error)?;
+            let batch: Vec<(Vec<u8>, Vec<u8>)> = {
+                let legacy = write.open_table(ENTRIES).map_err(db_error)?;
+                if let Some(last) = last_key.as_deref() {
+                    legacy.range(last..).map_err(db_error)?.skip(1).take(BATCH_SIZE)
+                        .map(|item| {
+                            let (key, value) = item.map_err(db_error)?;
+                            Ok((key.value().to_vec(), value.value().to_vec()))
+                        })
+                        .collect::<io::Result<Vec<_>>>()?
+                } else {
+                    legacy.iter().map_err(db_error)?.take(BATCH_SIZE)
+                        .map(|item| {
+                            let (key, value) = item.map_err(db_error)?;
+                            Ok((key.value().to_vec(), value.value().to_vec()))
+                        })
+                        .collect::<io::Result<Vec<_>>>()?
                 }
-                let volume = u64::from_be_bytes(k[..8].try_into().unwrap());
-                let frn = u64::from_be_bytes(k[8..].try_into().unwrap());
-                let entry = Self::decode(volume, frn, value.value())?;
-                let new_key = Self::key128(volume, u128::from(frn));
-                let mut row = Vec::with_capacity(value.value().len() + 8);
-                row.extend_from_slice(&u128::from(entry.parent_file_reference_number).to_le_bytes());
-                row.extend_from_slice(&value.value()[8..]);
-                target.insert(new_key.as_slice(), row.as_slice()).map_err(db_error)?;
-                let mut parent_key = Self::key128(volume, u128::from(entry.parent_file_reference_number)).to_vec();
-                parent_key.extend_from_slice(&u128::from(frn).to_be_bytes());
-                parents.insert(parent_key.as_slice(), &[][..]).map_err(db_error)?;
-                let mut posting = entry.name.to_lowercase().into_bytes();
-                posting.push(0);
-                posting.extend_from_slice(&new_key);
-                names.insert(posting.as_slice(), &[][..]).map_err(db_error)?;
-                for gram in Self::grams(&entry.name) {
-                    let mut posting = gram.into_bytes();
+            };
+            if batch.is_empty() {
+                drop(write);
+                break;
+            }
+
+            {
+                let mut target = write.open_table(MIGRATED).map_err(db_error)?;
+                let mut names = write.open_table(MIGRATED_NAMES).map_err(db_error)?;
+                let mut grams = write.open_table(MIGRATED_GRAMS).map_err(db_error)?;
+                let mut parents = write.open_table(UNIFIED_PARENTS).map_err(db_error)?;
+
+                for (key, value) in &batch {
+                    if key.len() != 16 {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid legacy key"));
+                    }
+                    let volume = u64::from_be_bytes(key[..8].try_into().unwrap());
+                    let frn = u64::from_be_bytes(key[8..].try_into().unwrap());
+                    let entry = Self::decode(volume, frn, value)?;
+                    let new_key = Self::key128(volume, u128::from(frn));
+                    let mut row = Vec::with_capacity(value.len() + 8);
+                    row.extend_from_slice(&u128::from(entry.parent_file_reference_number).to_le_bytes());
+                    row.extend_from_slice(&value[8..]);
+                    target.insert(new_key.as_slice(), row.as_slice()).map_err(db_error)?;
+
+                    let mut parent_key = Self::key128(volume, u128::from(entry.parent_file_reference_number)).to_vec();
+                    parent_key.extend_from_slice(&u128::from(frn).to_be_bytes());
+                    parents.insert(parent_key.as_slice(), &[][..]).map_err(db_error)?;
+
+                    let mut posting = entry.name.to_lowercase().into_bytes();
                     posting.push(0);
                     posting.extend_from_slice(&new_key);
-                    grams.insert(posting.as_slice(), &[][..]).map_err(db_error)?;
+                    names.insert(posting.as_slice(), &[][..]).map_err(db_error)?;
+
+                    for gram in Self::grams(&entry.name) {
+                        let mut posting = gram.into_bytes();
+                        posting.push(0);
+                        posting.extend_from_slice(&new_key);
+                        grams.insert(posting.as_slice(), &[][..]).map_err(db_error)?;
+                    }
                 }
-                let stored = target.get(new_key.as_slice()).map_err(db_error)?
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing migrated row"))?;
-                if stored.value() != row.as_slice() {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "migration row mismatch"));
-                }
-                count += 1;
-                if count % 10_000 == 0 { progress("Copying existing index", count, total); }
             }
+            write.commit().map_err(db_error)?;
+            count = count.saturating_add(batch.len() as u64);
+            last_key = batch.last().map(|(key, _)| key.clone());
             progress("Copying existing index", count, total);
-            if target.len().map_err(db_error)? != count || names.len().map_err(db_error)? != count {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "migration count mismatch"));
-            }
+        }
+
+        if count != total {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "migration source changed during copy"));
+        }
+
+        // Publish the snapshot marker and journal cursors only after all pages
+        // have committed. Until then the unified schema remains inactive.
+        let write = self.db.begin_write().map_err(db_error)?;
+        {
             let legacy_cursors = write.open_table(CHECKPOINTS).map_err(db_error)?;
             let mut unified_cursors = write.open_table(UNIFIED_CHECKPOINTS).map_err(db_error)?;
             for item in legacy_cursors.iter().map_err(db_error)? {
@@ -332,6 +367,10 @@ impl IndexStore {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid legacy journal cursor"));
                 }
                 unified_cursors.insert(key.value(), value.value()).map_err(db_error)?;
+            }
+            let mut schema = write.open_table(SCHEMA).map_err(db_error)?;
+            if schema.get("legacy_snapshot_version").map_err(db_error)?.is_some() {
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, "migration snapshot already exists"));
             }
             schema.insert("legacy_snapshot_version", 1).map_err(db_error)?;
             schema.insert("legacy_snapshot_count", count).map_err(db_error)?;
