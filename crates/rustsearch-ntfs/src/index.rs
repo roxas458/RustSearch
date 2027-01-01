@@ -1051,6 +1051,22 @@ mod tests {
     }
 
     #[test]
+    fn open_with_progress_reports_database_stages() {
+        let path = temp_path();
+        let _ = fs::remove_file(&path);
+        let mut stages = Vec::new();
+        let index = IndexStore::open_with_progress(&path, |stage, done, total| {
+            stages.push((stage.to_owned(), done, total));
+        }).unwrap();
+        assert_eq!(index.entry_count().unwrap(), 0);
+        assert!(stages.iter().any(|(stage, _, _)| stage == "Opening database"));
+        assert!(stages.iter().any(|(stage, _, _)| stage == "Verifying existing index"));
+        assert!(stages.iter().any(|(stage, done, total)| stage == "Index ready" && done == total));
+        drop(index);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
     fn updates_are_persistent_and_deduplicated() {
         let path = temp_path();
         let _ = fs::remove_file(&path);
