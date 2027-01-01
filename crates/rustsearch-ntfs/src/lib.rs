@@ -231,6 +231,7 @@ pub use windows::{
     discover_volumes,
     enumerate_mft,
     enumerate_mft_page,
+    enumerate_mft_page_with_buffer,
     query_journal,
     read_journal_page,
     wait_journal_page,
