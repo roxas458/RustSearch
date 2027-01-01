@@ -24,6 +24,7 @@ All notable changes to RustSearch are recorded here.
 - Added executable version metadata to Windows resources and a ZIP/SHA-256 package to the manual validation workflow.
 - Merged incremental metadata updates so already-loaded file details do not disappear between worker notifications.
 - Improved error reporting for database-directory creation, UAC refusal, and duplicate application instances.
+- Documented that the current elevated GUI can launch associated applications with elevated privileges; a non-elevated launch broker is still required for safe release readiness.
 - Removed the potentially incorrect root-level metadata fallback so partial paths cannot display metadata for an unrelated file.
 - Corrected the shared directory-path resolver to reject missing parents, cycles, and excessive depth instead of returning partial paths.
 
