@@ -44,6 +44,7 @@ struct RustSearchApp {
     query: String,
     column_widths: [f32; 6],
     textures: HashMap<String, egui::TextureHandle>,
+    icon_pixels: HashMap<String, shell_icons::Pixels>,
     generation: Arc<AtomicU64>,
     search_pending: bool,
     dark_theme: bool,
@@ -74,6 +75,7 @@ impl RustSearchApp {
             query: String::new(),
             column_widths,
             textures: HashMap::new(),
+            icon_pixels: HashMap::new(),
             generation,
             search_pending: false,
             dark_theme,
@@ -110,20 +112,29 @@ impl eframe::App for RustSearchApp {
                 UiEvent::SearchResults(id, results) if id == self.generation.load(Ordering::Acquire) => { self.results = results; self.details.clear(); self.selected_result = 0; self.sort_dirty = true; self.search_pending = false; },
                 UiEvent::SearchResults(_, _) => {},
                 UiEvent::Metadata(id, details, icons) if id == self.generation.load(Ordering::Acquire) => {
-                    self.details = details;
+                    self.details.extend(details);
                     self.sort_dirty = true;
                     let desired: std::collections::HashSet<_> = icons.keys().cloned().collect();
                     for (key, pixels) in icons {
+                        if self.icon_pixels.get(&key).is_some_and(|cached| Arc::ptr_eq(cached, &pixels)) {
+                            continue;
+                        }
+                        let image = egui::ColorImage::from_rgba_unmultiplied([shell_icons::ICON_SIZE; 2], pixels.as_slice());
                         if let Some(texture) = self.textures.get_mut(&key) {
-                            let image = egui::ColorImage::from_rgba_unmultiplied([shell_icons::ICON_SIZE; 2], pixels.as_slice());
                             texture.set(image, egui::TextureOptions::LINEAR);
+                            self.icon_pixels.insert(key, pixels);
                             continue;
                         }
                         if self.textures.len() >= shell_icons::CACHE_LIMIT {
-                            if let Some(old) = self.textures.keys().find(|old| !desired.contains(*old)).cloned() { self.textures.remove(&old); } else { continue; }
+                            if let Some(old) = self.textures.keys().find(|old| !desired.contains(*old)).cloned() {
+                                self.textures.remove(&old);
+                                self.icon_pixels.remove(&old);
+                            } else {
+                                continue;
+                            }
                         }
-                        let image = egui::ColorImage::from_rgba_unmultiplied([shell_icons::ICON_SIZE; 2], pixels.as_slice());
                         self.textures.insert(key.clone(), ctx.load_texture(format!("shell:{key}"), image, egui::TextureOptions::LINEAR));
+                        self.icon_pixels.insert(key, pixels);
                     }
                 },
                 UiEvent::Metadata(_, _, _) => {},
@@ -353,7 +364,7 @@ impl eframe::App for RustSearchApp {
                             let full_path = format!("{}\\{}", root.trim_end_matches('\\'), entry.path.trim_start_matches('\\'));
                             let selected = row_index == self.selected_result;
                             let name_response = ui.allocate_ui_with_layout(egui::vec2(name_width, 26.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                let key = full_path.clone();
+                                let key = icon_cache_key(entry, &full_path);
                                 if let Some(texture) = self.textures.get(&key) {
                                     ui.add(egui::Image::new(texture).fit_to_exact_size(egui::vec2(16.0, 16.0)));
                                 } else {
@@ -369,10 +380,14 @@ impl eframe::App for RustSearchApp {
                                     ui.close_menu();
                                 }
                                 if ui.button(match self.language { Language::English => "Open containing folder", Language::Russian => "Открыть папку" }).clicked() {
-                                    let folder = std::path::Path::new(&full_path)
-                                        .parent()
-                                        .map(std::path::Path::to_path_buf)
-                                        .unwrap_or_else(|| std::path::PathBuf::from(&root));
+                                    let folder = if entry.file_attributes & 0x10 != 0 {
+                                        std::path::PathBuf::from(&full_path)
+                                    } else {
+                                        std::path::Path::new(&full_path)
+                                            .parent()
+                                            .map(std::path::Path::to_path_buf)
+                                            .unwrap_or_else(|| std::path::PathBuf::from(&root))
+                                    };
                                     if !root.is_empty() { open_path_async(folder.to_string_lossy().into_owned()); }
                                     ui.close_menu();
                                 }
@@ -447,18 +462,23 @@ fn split_query_filters(query: &str) -> (String, QueryFilters) {
     let mut terms = Vec::new();
     let mut filters = QueryFilters::default();
     for token in query.split_whitespace() {
-        if let Some(value) = token.strip_prefix("ext:").filter(|v| !v.is_empty()) {
-            filters.extension = Some(value.trim_start_matches('.').to_lowercase());
-        } else if let Some(value) = token.strip_prefix("type:") {
-            match value.to_ascii_lowercase().as_str() {
+        let Some((key, value)) = token.split_once(':') else {
+            terms.push(token);
+            continue;
+        };
+        match key.to_ascii_lowercase().as_str() {
+            "ext" => {
+                let extension = value.trim_start_matches('.').to_ascii_lowercase();
+                if extension.is_empty() { terms.push(token); }
+                else { filters.extension = Some(extension); }
+            }
+            "type" => match value.to_ascii_lowercase().as_str() {
                 "file" | "files" => filters.kind = Some(false),
                 "folder" | "folders" | "dir" => filters.kind = Some(true),
                 _ => terms.push(token),
-            }
-        } else if let Some(value) = token.strip_prefix("volume:").filter(|v| !v.is_empty()) {
-            filters.volume = Some(value.to_ascii_lowercase());
-        } else {
-            terms.push(token);
+            },
+            "volume" if !value.is_empty() => filters.volume = Some(value.to_ascii_lowercase()),
+            _ => terms.push(token),
         }
     }
     (terms.join(" "), filters)
@@ -484,6 +504,17 @@ fn matches_query_filters(entry: &rustsearch_ntfs::UnifiedEntry, roots: &HashMap<
 
 fn file_kind_key(entry: &IndexedEntry) -> String {
     shell_icons::key(&entry.name, entry.file_attributes & 0x10 != 0)
+}
+
+fn icon_cache_key(entry: &IndexedEntry, full_path: &str) -> String {
+    if entry.file_attributes & 0x10 == 0
+        && std::path::Path::new(&entry.name).extension().and_then(|v| v.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("ico"))
+    {
+        full_path.to_owned()
+    } else {
+        file_kind_key(entry)
+    }
 }
 
 fn highlighted_name(name: &str, query: &str, selected: bool, color: egui::Color32) -> egui::text::LayoutJob {
@@ -560,6 +591,13 @@ fn localized_status(status: &str, language: Language) -> String {
     if language == Language::English { return status.to_owned(); }
     let translations = [
         ("Opening local index", "Открытие локального индекса"),
+        ("Opening database", "Открытие базы данных"),
+        ("Preparing database tables", "Подготовка таблиц базы данных"),
+        ("Preparing existing index", "Подготовка существующего индекса"),
+        ("Copying existing index", "Копирование существующего индекса"),
+        ("Verifying existing index", "Проверка существующего индекса"),
+        ("Finalizing index storage", "Завершение подготовки индекса"),
+        ("Index ready", "Индекс готов"),
         ("Opening index database", "Открытие базы индекса"),
         ("Index database ready.", "База индекса готова."),
         ("Cannot open RustSearch index", "Не удалось открыть индекс RustSearch"),
@@ -608,7 +646,7 @@ fn open_path_async(path: String) {
                 )
             };
             if (result as isize) <= 32 {
-                let message: Vec<u16> = format!("Windows could not open this item (Shell error {}).\\n\\n{}", result as isize, path).encode_utf16().chain(Some(0)).collect();
+                let message: Vec<u16> = format!("Windows could not open this item (Shell error {}).\n\n{}", result as isize, path).encode_utf16().chain(Some(0)).collect();
                 let title: Vec<u16> = "RustSearch — Open item".encode_utf16().chain(Some(0)).collect();
                 unsafe {
                     windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
@@ -954,7 +992,9 @@ fn run_app() -> eframe::Result<()> {
     let _ = rayon::ThreadPoolBuilder::new().num_threads(2).build_global();
     let path = database_path();
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).ok();
+        if let Err(error) = std::fs::create_dir_all(parent) {
+            return Err(eframe::Error::AppCreation(Box::new(error)));
+        }
     }
     let index = Arc::new(std::sync::OnceLock::<Result<Arc<IndexStore>, String>>::new());
 
@@ -967,7 +1007,10 @@ fn run_app() -> eframe::Result<()> {
     let init_events = event_tx.clone();
     let _ = event_tx.send(UiEvent::Status("Opening index database…".into()));
     let initializer = thread::spawn(move || {
-        let result = IndexStore::open(&path).map(Arc::new).map_err(|error| format!("Cannot open RustSearch index: {error}"));
+        let progress_events = init_events.clone();
+        let result = IndexStore::open_with_progress(&path, move |stage, done, total| {
+            let _ = progress_events.send(UiEvent::Status(format!("{stage}: {done}/{total}")));
+        }).map(Arc::new).map_err(|error| format!("Cannot open RustSearch index: {error}"));
         let event = match &result { Ok(_) => UiEvent::Status("Index database ready.".into()), Err(error) => UiEvent::IndexOpenFailed(error.clone()) };
         let _ = init_index.set(result);
         let _ = init_events.send(event);
@@ -1000,10 +1043,15 @@ fn run_app() -> eframe::Result<()> {
                 let key = entry_key(entry);
                 let Some(root) = roots.get(&entry.volume_id) else { continue; };
                 let path = format!("{}\\{}", root.trim_end_matches('\\'), entry.path.trim_start_matches('\\'));
-                if icons.len() < shell_icons::CACHE_LIMIT && !icons.contains_key(&path) {
-                    let kind = file_kind_key(entry);
-                    let pixels = icon_cache.get_path(&path).or_else(|| icon_cache.get(&kind));
-                    if let Some(pixels) = pixels { icons.insert(path.clone(), pixels); }
+                let kind = file_kind_key(entry);
+                let icon_key = icon_cache_key(entry, &path);
+                if icons.len() < shell_icons::CACHE_LIMIT && !icons.contains_key(&icon_key) {
+                    let pixels = if icon_key == path {
+                        icon_cache.get_path(&path).or_else(|| icon_cache.get(&kind))
+                    } else {
+                        icon_cache.get(&kind)
+                    };
+                    if let Some(pixels) = pixels { icons.insert(icon_key, pixels); }
                 }
                 if let Some((usn, loaded, cached)) = metadata_cache.get(&key) {
                     if *usn == entry.usn && loaded.elapsed() < Duration::from_secs(5) {
@@ -1157,3 +1205,58 @@ fn run_app() -> eframe::Result<()> {
     result
 }
 
+ 
+#[cfg(test)]
+mod app_tests {
+    use super::*;
+
+    #[test]
+    fn query_filters_are_case_insensitive() {
+        let (query, filters) = split_query_filters("EXT:.PDF TYPE:FOLDER VOLUME:c:");
+        assert!(query.is_empty());
+        assert_eq!(filters.extension.as_deref(), Some("pdf"));
+        assert_eq!(filters.kind, Some(true));
+        assert_eq!(filters.volume.as_deref(), Some("c:"));
+    }
+
+    #[test]
+    fn invalid_empty_extension_is_not_treated_as_a_filter() {
+        let (query, filters) = split_query_filters("ext:.. report");
+        assert_eq!(query, "ext:.. report");
+        assert!(filters.extension.is_none());
+    }
+
+    #[test]
+    fn ordinary_scoped_queries_are_preserved() {
+        let (query, filters) = split_query_filters(r"name:report C:\Users");
+        assert_eq!(query, r"name:report C:\Users");
+        assert!(filters.extension.is_none());
+        assert!(filters.kind.is_none());
+        assert!(filters.volume.is_none());
+    }
+
+    #[test]
+    fn icon_cache_uses_shared_type_icons_for_regular_files() {
+        let entry = IndexedEntry {
+            volume_id: 1,
+            file_reference_number: 2,
+            parent_file_reference_number: 5,
+            usn: 10,
+            reason: 0,
+            file_attributes: 0x80,
+            name: "report.pdf".into(),
+            path: "docs\\report.pdf".into(),
+        };
+        assert_eq!(icon_cache_key(&entry, r"C:\docs\report.pdf"), "pdf");
+    }
+
+    #[test]
+    fn icon_cache_uses_individual_icons_only_for_executables_and_ico_files() {
+        let exe = IndexedEntry {
+            volume_id: 1, file_reference_number: 2, parent_file_reference_number: 5,
+            usn: 10, reason: 0, file_attributes: 0x80,
+            name: "tool.EXE".into(), path: "tool.EXE".into(),
+        };
+        assert_eq!(icon_cache_key(&exe, r"C:\tool.EXE"), r"C:\tool.EXE");
+    }
+}
