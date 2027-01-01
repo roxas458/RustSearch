@@ -80,7 +80,7 @@ The workflow is manual; pushes to `main` do not start a build automatically.
 - **Elevation caution:** the current 0.1.0 application runs its GUI with the elevated token so it can access raw NTFS volumes. Items opened through Windows Shell may cause their associated applications to inherit elevated privileges. Do not use the Open action on untrusted files; isolating indexing in a least-privilege service and launching files through a non-elevated shell broker remains future work.
 - Search is limited to 500 results per query.
 - File-content search is not implemented.
-- File size and modified time are read from the resolved indexed path on the live filesystem for visible search results. Deleted, inaccessible, or temporarily incomplete paths can show a dash; RustSearch does not guess another path for metadata.
+- File size and modified time are read from the resolved indexed path on the live filesystem for visible search results. Deleted, inaccessible, or temporarily incomplete paths can show a dash; RustSearch does not guess another path for metadata. Search results with an incomplete parent chain remain discoverable by name but do not expose an actionable path until the parent chain is available.
 - Directory sizes are not calculated.
 - Generic files use Windows type icons. Individual resource icons are attempted only for `.exe` and `.ico` files.
 - V4 extent metadata is stored separately and is not exposed as a file-content or allocation-map search feature.
