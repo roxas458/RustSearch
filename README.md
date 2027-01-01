@@ -18,14 +18,14 @@ RustSearch is a native Rust desktop application. It builds a local, disk-backed 
 - Search is asynchronous, debounced, cancellable, and uses a bounded command queue.
 
 ### NTFS indexing
-- Discovers local fixed NTFS volumes with drive letters.
+- Discovers local fixed and removable NTFS volumes with drive letters.
 - Enumerates the MFT in bounded pages and persists the next file-reference cursor.
 - Replays USN change records and stores journal checkpoints atomically with each committed page.
 - Handles V2 and V3 filename records using 64-bit and 128-bit file-reference numbers.
 - Stores V4 extent records separately because they do not carry filenames.
 - Detects invalid journal checkpoints and rebuilds the affected volume index.
 - Keeps the database on disk at `%LOCALAPPDATA%\RustSearch\index.redb`.
-- Reports the stages and row counts of database migration when opening an older index.
+- Reports the stages and row counts of database migration when opening an older index, with a visible progress indicator.
 
 ### Windows desktop integration
 - Native egui interface with English and Russian UI text.
@@ -80,7 +80,7 @@ The workflow is manual; pushes to `main` do not start a build automatically.
 - Indexing raw NTFS metadata generally requires administrator permission. RustSearch requests elevation at startup.
 - Search is limited to 500 results per query.
 - File-content search is not implemented.
-- File size and modified time are read from the live filesystem for visible search results. Deleted, inaccessible, or unresolved entries can show a dash.
+- File size and modified time are read from the resolved indexed path on the live filesystem for visible search results. Deleted, inaccessible, or temporarily incomplete paths can show a dash; RustSearch does not guess another path for metadata.
 - Directory sizes are not calculated.
 - Generic files use Windows type icons. Individual resource icons are attempted only for `.exe` and `.ico` files.
 - V4 extent metadata is stored separately and is not exposed as a file-content or allocation-map search feature.
