@@ -1123,6 +1123,32 @@ mod tests {
 
 
     #[test]
+    fn filter_only_search_scans_entries_without_a_text_query() {
+        let path = temp_path();
+        let _ = fs::remove_file(&path);
+        let index = IndexStore::open(&path).unwrap();
+        let records = [
+            UsnRecordV2 { file_reference_number: 10, parent_file_reference_number: 2,
+                usn: 1, timestamp: 0, reason: 0x100, file_attributes: 0,
+                file_name: "one.pdf".into() },
+            UsnRecordV2 { file_reference_number: 11, parent_file_reference_number: 2,
+                usn: 2, timestamp: 0, reason: 0x100, file_attributes: 0,
+                file_name: "two.txt".into() },
+            UsnRecordV2 { file_reference_number: 12, parent_file_reference_number: 2,
+                usn: 3, timestamp: 0, reason: 0x100, file_attributes: 0x10,
+                file_name: "Documents".into() },
+        ];
+        index.apply_usn_page(21, &records, IndexCheckpoint::default()).unwrap();
+        let pdf_only = index.search_filtered("", 10, || false, |entry| {
+            entry.file_attributes & 0x10 == 0 && entry.name.to_ascii_lowercase().ends_with(".pdf")
+        }).unwrap();
+        assert_eq!(pdf_only.len(), 1);
+        assert_eq!(pdf_only[0].name, "one.pdf");
+        drop(index);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
     fn v3_records_keep_full_128_bit_identifiers() {
         let path = temp_path();
         let _ = fs::remove_file(&path);
