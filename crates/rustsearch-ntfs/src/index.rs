@@ -695,15 +695,21 @@ impl IndexStore {
                 let mut visited = std::collections::HashSet::new();
                 visited.insert(entry.file_reference_number);
                 let mut parent = entry.parent_file_reference_number;
-                while visited.insert(parent) {
+                let mut resolved = parent == 0 || parent == entry.file_reference_number;
+                while !resolved && visited.insert(parent) {
                     if cancelled() { return Err(io::Error::from(io::ErrorKind::Interrupted)); }
                     if visited.len() > 1024 { break; }
                     let key = Self::key128(volume, parent);
                     let Some(row) = entries.get(key.as_slice()).map_err(db_error)? else { break; };
                     let ancestor = UnifiedEntry::decode(volume, parent, row.value())?;
                     if !ancestor.name.is_empty() && ancestor.name != "." { parts.push(ancestor.name); }
+                    if ancestor.parent_file_reference_number == parent || ancestor.parent_file_reference_number == 0 {
+                        resolved = true;
+                        break;
+                    }
                     parent = ancestor.parent_file_reference_number;
                 }
+                if !resolved { continue; }
                 parts.reverse();
                 results.push((entry, parts.join("\\")));
             }
@@ -751,15 +757,21 @@ impl IndexStore {
                 let mut visited = std::collections::HashSet::new();
                 visited.insert(root);
                 let mut parent = root_entry.parent_file_reference_number;
-                while visited.insert(parent) {
+                let mut resolved = parent == 0 || parent == root;
+                while !resolved && visited.insert(parent) {
                     if cancelled() { return Err(io::Error::from(io::ErrorKind::Interrupted)); }
                     if visited.len() > 1024 { break; }
                     let key = Self::key128(volume, parent);
                     let Some(row) = entries.get(key.as_slice()).map_err(db_error)? else { break; };
                     let ancestor = UnifiedEntry::decode(volume, parent, row.value())?;
                     if !ancestor.name.is_empty() && ancestor.name != "." { prefix.push(ancestor.name); }
+                    if ancestor.parent_file_reference_number == parent || ancestor.parent_file_reference_number == 0 {
+                        resolved = true;
+                        break;
+                    }
                     parent = ancestor.parent_file_reference_number;
                 }
+                if !resolved { continue; }
                 prefix.reverse();
                 let prefix = prefix.join("\\");
                 // Filter on the complete path during traversal, not after applying the limit.
@@ -834,9 +846,10 @@ impl IndexStore {
             let mut visited = std::collections::HashSet::new();
             visited.insert(frn);
             let mut parent = entry.parent_file_reference_number;
-            while visited.insert(parent) {
-                    if cancelled() { return Err(io::Error::from(io::ErrorKind::Interrupted)); }
-                    if visited.len() > 1024 { break; }
+            let mut resolved = parent == 0 || parent == frn;
+            while !resolved && visited.insert(parent) {
+                if cancelled() { return Err(io::Error::from(io::ErrorKind::Interrupted)); }
+                if visited.len() > 1024 { break; }
                 let cache_key = (volume, parent);
                 if !ancestors.contains_key(&cache_key) {
                     if ancestors.len() >= 4096 { ancestors.clear(); }
@@ -851,8 +864,13 @@ impl IndexStore {
                 if !name.is_empty() && name != "." {
                     parts.push(name.clone());
                 }
+                if *next_parent == parent || *next_parent == 0 {
+                    resolved = true;
+                    break;
+                }
                 parent = *next_parent;
             }
+            if !resolved { continue; }
             parts.reverse();
             let path = parts.join("\\");
             if mode == 2 && !path.to_lowercase().contains(needle) { continue; }
@@ -1222,6 +1240,25 @@ mod tests {
         let _ = fs::remove_file(path);
     }
 
+
+    #[test]
+    fn search_keeps_name_results_but_never_returns_an_incomplete_path() {
+        let path = temp_path();
+        let _ = fs::remove_file(&path);
+        let index = IndexStore::open(&path).unwrap();
+        let orphan = UsnRecordV2 {
+            file_reference_number: 50, parent_file_reference_number: 999,
+            usn: 1, timestamp: 0, reason: 0x100, file_attributes: 0,
+            file_name: "orphan.txt".into(),
+        };
+        index.apply_usn_page(31, &[orphan], IndexCheckpoint::default()).unwrap();
+        let name_results = index.search("orphan", 10).unwrap();
+        assert_eq!(name_results.len(), 1);
+        assert!(name_results[0].path.is_empty());
+        assert!(index.search(r"path:orphan.txt", 10).unwrap().is_empty());
+        drop(index);
+        let _ = fs::remove_file(path);
+    }
 
     #[test]
     fn filter_only_search_scans_entries_without_a_text_query() {
