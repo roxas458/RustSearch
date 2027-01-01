@@ -76,7 +76,7 @@ The workflow is manual; pushes to `main` do not start a build automatically.
 
 ## Important limitations
 
-- Only fixed local NTFS volumes that have drive letters are enumerated. Network shares, non-NTFS filesystems, and NTFS mount points without drive letters are not included.
+- Fixed and removable local NTFS volumes with drive letters are enumerated. Network shares, non-NTFS filesystems, and NTFS mount points without drive letters are not included.
 - Indexing raw NTFS metadata generally requires administrator permission. RustSearch requests elevation at startup.
 - Search is limited to 500 results per query.
 - File-content search is not implemented.
