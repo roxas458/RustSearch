@@ -77,6 +77,7 @@ The workflow is manual; pushes to `main` do not start a build automatically.
 
 - Fixed and removable local NTFS volumes with drive letters are enumerated. Network shares, non-NTFS filesystems, and NTFS mount points without drive letters are not included.
 - Indexing raw NTFS metadata generally requires administrator permission. RustSearch requests elevation at startup.
+- **Elevation caution:** the current 0.1.0 application runs its GUI with the elevated token so it can access raw NTFS volumes. Items opened through Windows Shell may cause their associated applications to inherit elevated privileges. Do not use the Open action on untrusted files; isolating indexing in a least-privilege service and launching files through a non-elevated shell broker remains future work.
 - Search is limited to 500 results per query.
 - File-content search is not implemented.
 - File size and modified time are read from the resolved indexed path on the live filesystem for visible search results. Deleted, inaccessible, or temporarily incomplete paths can show a dash; RustSearch does not guess another path for metadata.
