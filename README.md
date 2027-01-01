@@ -23,7 +23,7 @@ RustSearch is a native Rust desktop application. It builds a local, disk-backed 
 - Replays USN change records and stores journal checkpoints atomically with each committed page.
 - Handles V2 and V3 filename records using 64-bit and 128-bit file-reference numbers.
 - Stores V4 extent records separately because they do not carry filenames.
-- Detects invalid journal checkpoints and rebuilds the affected volume index.
+- Detects invalid journal checkpoints and rebuilds the affected volume index. Volume resets and legacy migrations use bounded-size write transactions.
 - Keeps the database on disk at `%LOCALAPPDATA%\RustSearch\index.redb`.
 - Reports the stages and row counts of database migration when opening an older index, with a visible progress indicator.
 
