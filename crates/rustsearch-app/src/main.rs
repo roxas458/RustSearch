@@ -274,8 +274,15 @@ impl eframe::App for RustSearchApp {
 
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                let status = localized_status(&self.status, self.language);
-                if self.database_progress.is_some() && self.status != "Index database ready." {
+                let searching = self.search_pending || self.pending_search.is_some();
+                let status = if self.search_pending {
+                    match self.language { Language::English => "Searching…".to_owned(), Language::Russian => "Выполняется поиск…".to_owned() }
+                } else if self.pending_search.is_some() {
+                    match self.language { Language::English => "Preparing search…".to_owned(), Language::Russian => "Подготовка поиска…".to_owned() }
+                } else {
+                    localized_status(&self.status, self.language)
+                };
+                if searching || (self.database_progress.is_some() && self.status != "Index database ready.") {
                     ui.spinner();
                 }
                 ui.label(egui::RichText::new(status).size(14.0));
