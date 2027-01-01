@@ -757,12 +757,21 @@ fn sync_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
     let send = |message: String| { let _ = events.send(UiEvent::Status(message)); };
     let journal = match query_journal(volume) {
         Ok(journal) => journal,
-        Err(error) => { send(format!("{}: journal unavailable ({error})", volume.drive)); return; }
+        Err(error) => {
+            if let Some(count) = progress.get(&volume_id).copied() {
+                let _ = events.send(UiEvent::IndexProgress(volume.drive.clone(), count, true));
+            }
+            send(format!("{}: journal unavailable ({error})", volume.drive));
+            return;
+        }
     };
 
     let saved = match index.checkpoint(volume_id) {
         Ok(saved) => saved,
         Err(error) => {
+            if let Some(count) = progress.get(&volume_id).copied() {
+                let _ = events.send(UiEvent::IndexProgress(volume.drive.clone(), count, true));
+            }
             send(format!("{}: checkpoint read failed ({error})", volume.drive));
             return;
         }
@@ -780,7 +789,10 @@ fn sync_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
         Some(checkpoint) => Some(checkpoint),
         None => {
             send(format!("Building index for {}…", volume.drive));
+            progress.remove(&volume_id);
+            let _ = events.send(UiEvent::IndexProgress(volume.drive.clone(), 0, false));
             if let Err(error) = index.clear_volume(volume_id) {
+                let _ = events.send(UiEvent::IndexProgress(volume.drive.clone(), 0, true));
                 send(format!("{}: cannot reset stale index ({error})", volume.drive));
                 return;
             }
@@ -791,10 +803,10 @@ fn sync_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
                 mft_complete: false,
             };
             if let Err(error) = index.apply_usn_page(volume_id, &[], initial) {
+                let _ = events.send(UiEvent::IndexProgress(volume.drive.clone(), 0, true));
                 send(format!("{}: cannot initialize index ({error})", volume.drive));
                 return;
             }
-            progress.remove(&volume_id);
             let _ = events.send(UiEvent::IndexChanged);
             Some(initial)
         }
@@ -818,6 +830,7 @@ fn sync_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
                     checkpoint.next_file_reference_number = next.next_file_reference_number;
                     checkpoint.mft_complete = page_completed;
                     if let Err(error) = index.apply_mixed_page(volume_id, &records.v2, &records.v3, &records.v4, checkpoint) {
+                        let _ = events.send(UiEvent::IndexProgress(volume.drive.clone(), processed, true));
                         send(format!("{}: MFT page write failed ({error})", volume.drive));
                         return;
                     }
@@ -840,6 +853,7 @@ fn sync_volume(index: &IndexStore, volume: &rustsearch_ntfs::NtfsVolume,
                     thread::sleep(Duration::from_millis(2));
                 }
                 Err(error) => {
+                    let _ = events.send(UiEvent::IndexProgress(volume.drive.clone(), processed, true));
                     send(format!("{}: MFT enumeration stopped ({error}); progress saved.", volume.drive));
                     return;
                 }
