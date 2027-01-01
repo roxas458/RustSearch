@@ -244,7 +244,9 @@ impl eframe::App for RustSearchApp {
                 if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
                     if let Some(entry) = self.results.get(self.selected_result) {
                         if let Some(root) = self.volume_roots.get(&entry.volume_id) {
-                            open_path_async(format!("{}\\{}", root.trim_end_matches('\\'), entry.path));
+                            if !entry.path.is_empty() {
+                                open_path_async(format!("{}\\{}", root.trim_end_matches('\\'), entry.path));
+                            }
                         }
                     }
                 }
@@ -410,7 +412,11 @@ impl eframe::App for RustSearchApp {
                             let entry = &self.results[row_index];
                             ui.horizontal(|ui| {
                             let root = self.volume_roots.get(&entry.volume_id).cloned().unwrap_or_default();
-                            let full_path = format!("{}\\{}", root.trim_end_matches('\\'), entry.path.trim_start_matches('\\'));
+                            let full_path = if entry.path.is_empty() || root.is_empty() {
+                                String::new()
+                            } else {
+                                format!("{}\\{}", root.trim_end_matches('\\'), entry.path.trim_start_matches('\\'))
+                            };
                             let selected = row_index == self.selected_result;
                             let name_response = ui.allocate_ui_with_layout(egui::vec2(name_width, 26.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                 let key = icon_cache_key(entry, &full_path);
@@ -422,13 +428,13 @@ impl eframe::App for RustSearchApp {
                                 ui.add_sized([(name_width - 26.0).max(20.0), 26.0], egui::Label::new(highlighted_name(&entry.name, &self.query, selected, ui.visuals().text_color())).truncate().sense(egui::Sense::click()))
                             }).inner.on_hover_text(format!("{}\nFRN: {:X}", full_path, entry.file_reference_number));
                             if name_response.clicked() { self.selected_result = row_index; }
-                            if name_response.double_clicked() && !root.is_empty() { open_path_async(full_path.clone()); }
+                            if name_response.double_clicked() && !full_path.is_empty() { open_path_async(full_path.clone()); }
                             name_response.context_menu(|ui| {
-                                if ui.button(match self.language { Language::English => "Open", Language::Russian => "Открыть" }).clicked() {
-                                    if !root.is_empty() { open_path_async(full_path.clone()); }
+                                if ui.add_enabled(!full_path.is_empty(), egui::Button::new(match self.language { Language::English => "Open", Language::Russian => "Открыть" })).clicked() {
+                                    open_path_async(full_path.clone());
                                     ui.close_menu();
                                 }
-                                if ui.button(match self.language { Language::English => "Open containing folder", Language::Russian => "Открыть папку" }).clicked() {
+                                if ui.add_enabled(!full_path.is_empty(), egui::Button::new(match self.language { Language::English => "Open containing folder", Language::Russian => "Открыть папку" })).clicked() {
                                     let folder = if entry.file_attributes & 0x10 != 0 {
                                         std::path::PathBuf::from(&full_path)
                                     } else {
@@ -449,7 +455,10 @@ impl eframe::App for RustSearchApp {
                                     ui.close_menu();
                                 }
                             });
-                            let path_response = ui.add_sized([path_width, 26.0], egui::Label::new(egui::RichText::new(&full_path).size(14.0)).truncate()).on_hover_text(&full_path);
+                            let path_label = if full_path.is_empty() {
+                                match self.language { Language::English => "Path is still resolving…", Language::Russian => "Путь ещё определяется…" }
+                            } else { full_path.as_str() };
+                            let path_response = ui.add_sized([path_width, 26.0], egui::Label::new(egui::RichText::new(path_label).size(14.0)).truncate()).on_hover_text(path_label);
                             path_response.context_menu(|ui| {
                                 if ui.button(match self.language { Language::English => "Copy full path", Language::Russian => "Копировать полный путь" }).clicked() {
                                     ui.ctx().copy_text(full_path.clone());
@@ -467,7 +476,7 @@ impl eframe::App for RustSearchApp {
                             let details = self.details.get(&(entry.volume_id, entry.file_reference_number));
                             ui.add_sized([size_width, 26.0], egui::Label::new(details.and_then(|d| d.size).map(format_size).unwrap_or_else(|| "—".into())).truncate());
                             ui.add_sized([date_width, 26.0], egui::Label::new(details.and_then(|d| d.modified).map(format_utc).unwrap_or_else(|| "—".into())).truncate());
-                            if ui.small_button(match self.language { Language::English => "Open", Language::Russian => "Открыть" }).clicked() && !root.is_empty() {
+                            if ui.add_enabled(!full_path.is_empty(), egui::Button::new(match self.language { Language::English => "Open", Language::Russian => "Открыть" })).clicked() {
                                 open_path_async(full_path.clone());
                             }
                             });
@@ -566,6 +575,8 @@ fn file_kind_key(entry: &IndexedEntry) -> String {
 
 fn icon_cache_key(entry: &IndexedEntry, full_path: &str) -> String {
     if entry.file_attributes & 0x10 == 0
+        && !entry.path.is_empty()
+        && !full_path.is_empty()
         && std::path::Path::new(&entry.name).extension().and_then(|v| v.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("ico"))
     {
@@ -1148,10 +1159,14 @@ fn run_app() -> eframe::Result<()> {
                 let metadata_path = std::path::PathBuf::from(&path);
                 // Never fall back to root\\filename: an incomplete parent chain
                 // could otherwise return metadata for an unrelated same-named file.
-                let metadata = std::fs::metadata(&metadata_path)
-                    .or_else(|_| std::fs::symlink_metadata(&metadata_path));
+                let metadata = if path.is_empty() {
+                    None
+                } else {
+                    std::fs::metadata(&metadata_path)
+                        .or_else(|_| std::fs::symlink_metadata(&metadata_path)).ok()
+                };
                 let detail = match metadata {
-                    Ok(meta) => FileDetails {
+                    Some(meta) => FileDetails {
                         size: meta.is_file().then(|| meta.len()),
                         modified: meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|t| t.as_secs()),
                     },
