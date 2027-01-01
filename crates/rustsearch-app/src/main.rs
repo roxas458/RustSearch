@@ -882,7 +882,7 @@ fn run_indexing(index: Arc<IndexStore>, events: mpsc::Sender<UiEvent>, shutdown:
 fn ensure_elevated() -> Result<bool, String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK, SW_SHOWNORMAL};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     let is_admin = unsafe { IsUserAnAdmin() } != 0;
     if is_admin { return Ok(false); }
@@ -906,12 +906,6 @@ fn ensure_elevated() -> Result<bool, String> {
         )
     };
     if (result as isize) <= 32 {
-        let title: Vec<u16> = "RustSearch".encode_utf16().chain(Some(0)).collect();
-        let message: Vec<u16> = match load_language() {
-            Language::English => "Administrator permission is required to index NTFS volumes. Restart RustSearch and approve the Windows UAC prompt.",
-            Language::Russian => "Для индексации NTFS необходимы права администратора. Перезапустите RustSearch и подтвердите запрос UAC.",
-        }.encode_utf16().chain(Some(0)).collect();
-        unsafe { MessageBoxW(std::ptr::null_mut(), message.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING); }
         return Err("Administrator permission was not granted; NTFS indexing was not started.".into());
     }
     Ok(true)
@@ -942,7 +936,15 @@ fn main() -> eframe::Result<()> {
     let result = run_app();
     #[cfg(windows)]
     if let Err(error) = &result {
-        let message: Vec<u16> = format!("RustSearch: {error}").encode_utf16().chain(Some(0)).collect();
+        let raw = error.to_string();
+        let description = match load_language() {
+            Language::Russian if raw.contains("Administrator permission") =>
+                "Для индексации NTFS необходимы права администратора. Запустите RustSearch повторно и подтвердите запрос UAC.",
+            Language::Russian if raw.contains("Elevated relaunch") =>
+                "Windows не предоставила приложению права администратора. Повторите запуск RustSearch.",
+            _ => raw.as_str(),
+        };
+        let message: Vec<u16> = format!("RustSearch: {description}").encode_utf16().chain(Some(0)).collect();
         let title: Vec<u16> = "RustSearch".encode_utf16().chain(Some(0)).collect();
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(std::ptr::null_mut(), message.as_ptr(), title.as_ptr(), windows_sys::Win32::UI::WindowsAndMessaging::MB_OK | windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONERROR); }
     }
@@ -968,7 +970,13 @@ fn acquire_instance() -> Option<InstanceGuard> {
     let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
     if !handle.is_null() && error != 183 { return Some(InstanceGuard(handle)); }
     if !handle.is_null() { unsafe { windows_sys::Win32::Foundation::CloseHandle(handle); } }
-    let message: Vec<u16> = (if error == 183 { "RustSearch is already running. Open it from the system tray." } else { "Cannot acquire RustSearch instance lock." }).encode_utf16().chain(Some(0)).collect();
+    let text = match (load_language(), error == 183) {
+        (Language::Russian, true) => "RustSearch уже запущен. Откройте его через значок в системном трее.",
+        (Language::Russian, false) => "Не удалось создать блокировку единственного экземпляра RustSearch.",
+        (Language::English, true) => "RustSearch is already running. Open it from the system tray.",
+        (Language::English, false) => "Cannot acquire RustSearch instance lock.",
+    };
+    let message: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
     let title: Vec<u16> = "RustSearch".encode_utf16().chain(Some(0)).collect();
     unsafe { windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(std::ptr::null_mut(), message.as_ptr(), title.as_ptr(), 0x40); }
     None
@@ -1089,9 +1097,9 @@ fn run_app() -> eframe::Result<()> {
     });
     let search_worker = thread::spawn(move || {
         let Some(search_index) = wait_for_index(&search_index, &search_shutdown) else {
-            // Drop the receiver before notifying the UI, so no request can remain queued.
+            // The initializer owns the authoritative database error event.
+            // Avoid replacing its useful message with a generic shutdown error.
             drop(command_rx);
-            let _ = search_events.send(UiEvent::IndexOpenFailed("Index unavailable. Close other RustSearch instances and restart the application.".into()));
             return;
         };
         while !search_shutdown.load(Ordering::Acquire) {
