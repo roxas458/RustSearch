@@ -15,9 +15,18 @@ jobs:
         run: cargo test --workspace
       - name: Build release
         run: cargo build --workspace --release
-      - name: Upload Windows executable
+      - name: Package executable and checksum
+        shell: pwsh
+        run: |
+          Compress-Archive -Path target/release/rustsearch.exe -DestinationPath target/release/RustSearch-0.1.0-Windows-x64.zip -Force
+          $hash = (Get-FileHash target/release/rustsearch.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  rustsearch.exe" | Set-Content -NoNewline -Encoding ascii target/release/rustsearch.exe.sha256
+      - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v4
         with:
           name: RustSearch-0.1.0-Windows-x64
-          path: target/release/rustsearch.exe
+          path: |
+            target/release/rustsearch.exe
+            target/release/RustSearch-0.1.0-Windows-x64.zip
+            target/release/rustsearch.exe.sha256
           if-no-files-found: error
