@@ -571,7 +571,8 @@ fn icon_cache_key(entry: &IndexedEntry, full_path: &str) -> String {
 fn highlighted_name(name: &str, query: &str, selected: bool, color: egui::Color32) -> egui::text::LayoutJob {
     let (base_query, _) = split_query_filters(query);
     let query = base_query.trim();
-    let needle = query.strip_prefix("name:").or_else(|| query.strip_prefix("contains:")).unwrap_or(query).to_lowercase();
+    let normalized_query = query.to_lowercase();
+    let needle = normalized_query.strip_prefix("name:").or_else(|| normalized_query.strip_prefix("contains:")).unwrap_or(&normalized_query).to_owned();
     let mut folded = String::new();
     let mut spans = Vec::new();
     for (offset, ch) in name.char_indices() {
@@ -1298,6 +1299,19 @@ mod app_tests {
         assert!(filters.extension.is_none());
         assert!(filters.kind.is_none());
         assert!(filters.volume.is_none());
+    }
+
+    #[test]
+    fn size_and_utc_formatting_are_stable() {
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(1024), "1.0 KB");
+        assert_eq!(format_utc(0), "1970-01-01 00:00");
+    }
+
+    #[test]
+    fn uppercase_search_operator_highlights_filename_matches() {
+        let job = highlighted_name("AnnualReport.pdf", "NAME:REPORT", false, egui::Color32::WHITE);
+        assert!(job.sections.iter().any(|section| section.format.background == egui::Color32::from_rgb(240, 190, 65)));
     }
 
     #[test]
