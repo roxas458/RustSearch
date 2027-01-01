@@ -44,5 +44,10 @@ fn main() {
         .set_icon(icon.to_str().expect("Unicode icon path"))
         .set("ProductName", "RustSearch")
         .set("FileDescription", "Native NTFS File Search")
+        .set("CompanyName", "roxas458")
+        .set("InternalName", "RustSearch")
+        .set("OriginalFilename", "rustsearch.exe")
+        .set("FileVersion", "0.1.0")
+        .set("ProductVersion", "0.1.0")
         .compile().expect("compile Windows resources");
 }
