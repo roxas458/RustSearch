@@ -8,6 +8,7 @@ use rustsearch_ntfs::{
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
+#[cfg(not(windows))]
 use std::process::Command;
 use std::sync::{mpsc, Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}};
 use std::thread;
@@ -60,6 +61,7 @@ struct RustSearchApp {
     progress: HashMap<String, (u64, bool)>,
     index_count: Option<u64>,
     sort_dirty: bool,
+    settings_save_at: Option<Instant>,
     command_tx: mpsc::SyncSender<WorkerCommand>,
     event_rx: mpsc::Receiver<UiEvent>,
     pending_search: Option<Instant>,
@@ -92,6 +94,7 @@ impl RustSearchApp {
             progress: HashMap::new(),
             index_count: None,
             sort_dirty: true,
+            settings_save_at: None,
             command_tx,
             event_rx,
             pending_search: None,
@@ -104,8 +107,14 @@ impl RustSearchApp {
     }
 }
 
+impl RustSearchApp {
+    fn schedule_settings_save(&mut self) {
+        self.settings_save_at = Some(Instant::now() + Duration::from_millis(450));
+    }
+}
+
 impl Drop for RustSearchApp {
-    fn drop(&mut self) { save_settings(self); self.shutdown.store(true, Ordering::Release); }
+    fn drop(&mut self) { let _ = save_settings(self); self.shutdown.store(true, Ordering::Release); }
 }
 
 impl eframe::App for RustSearchApp {
@@ -193,9 +202,15 @@ impl eframe::App for RustSearchApp {
                 ui.heading("RustSearch");
                 if ui.button(if self.dark_theme { "☀" } else { "☾" }).clicked() {
                     self.dark_theme = !self.dark_theme;
+                    self.schedule_settings_save();
                     ctx.set_visuals(if self.dark_theme { egui::Visuals::dark() } else { egui::Visuals::light() });
                 }
-                if ui.small_button(match self.language { Language::English => "RU", Language::Russian => "EN" }).clicked() { self.language = match self.language { Language::English => Language::Russian, Language::Russian => Language::English }; save_language(self.language); }
+                if ui.small_button(match self.language { Language::English => "RU", Language::Russian => "EN" }).clicked() {
+                    self.language = match self.language { Language::English => Language::Russian, Language::Russian => Language::English };
+                    if let Err(error) = save_language(self.language) {
+                        self.status = format!("Cannot save language preference: {error}");
+                    }
+                }
                 ui.label(egui::RichText::new("0.1.0")
                     .small().color(egui::Color32::from_rgb(100, 170, 230)));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -326,7 +341,9 @@ impl eframe::App for RustSearchApp {
                 };
                 ui.collapsing(match self.language { Language::English => "Column widths", Language::Russian => "Ширина столбцов" }, |ui| {
                     for (label, width) in headers.iter().zip(self.column_widths.iter_mut()) {
-                        ui.add(egui::Slider::new(width, 70.0..=700.0).text(*label));
+                        if ui.add(egui::Slider::new(width, 70.0..=700.0).text(*label)).changed() {
+                            self.settings_save_at = Some(Instant::now() + Duration::from_millis(450));
+                        }
                     }
                 });
                 egui::ScrollArea::horizontal().auto_shrink([false, false]).show(ui, |ui| {
@@ -340,11 +357,13 @@ impl eframe::App for RustSearchApp {
                             if response.clicked() {
                                 self.sort_descending = self.sort_column as usize == column && !self.sort_descending;
                                 self.sort_column = column as u8; self.sort_dirty = true;
+                                self.schedule_settings_save();
                             }
                             {
                                 let grip = ui.add_sized([10.0, 26.0], egui::Label::new("⋮").sense(egui::Sense::drag()).selectable(false));
                                 if grip.dragged() {
                                     self.column_widths[column] = (self.column_widths[column] + ctx.input(|i| i.pointer.delta().x)).clamp(70.0, 700.0);
+                                    self.schedule_settings_save();
                                     ctx.request_repaint();
                                 }
                                 grip.on_hover_text(match self.language { Language::English => "Drag to resize this column", Language::Russian => "Перетащите, чтобы изменить ширину столбца" });
@@ -466,7 +485,16 @@ impl eframe::App for RustSearchApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
-        ctx.request_repaint_after(Duration::from_millis(if self.search_pending || self.pending_search.is_some() { 50 } else { 350 }));
+        if self.settings_save_at.is_some_and(|deadline| Instant::now() >= deadline) {
+            match save_settings(self) {
+                Ok(()) => self.settings_save_at = None,
+                Err(error) => {
+                    self.settings_save_at = None;
+                    self.status = format!("Cannot save settings: {error}");
+                }
+            }
+        }
+        ctx.request_repaint_after(Duration::from_millis(if self.search_pending || self.pending_search.is_some() || self.settings_save_at.is_some() { 50 } else { 350 }));
     }
 }
 
@@ -581,10 +609,12 @@ fn load_settings() -> (bool, [f32; 6], u8, bool) {
     settings
 }
 
-fn save_settings(app: &RustSearchApp) {
+fn save_settings(app: &RustSearchApp) -> std::io::Result<()> {
+    let path = database_path().with_file_name("ui-settings.txt");
+    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
     let widths = app.column_widths.iter().map(|w| w.to_string()).collect::<Vec<_>>().join(" ");
-    let _ = std::fs::write(database_path().with_file_name("ui-settings.txt"),
-        format!("{} {} {} {}", if app.dark_theme { "dark" } else { "light" }, widths, app.sort_column, if app.sort_descending { "desc" } else { "asc" }));
+    std::fs::write(path,
+        format!("{} {} {} {}", if app.dark_theme { "dark" } else { "light" }, widths, app.sort_column, if app.sort_descending { "desc" } else { "asc" }))
 }
 
 fn format_size(bytes: u64) -> String {
@@ -625,6 +655,8 @@ fn localized_status(status: &str, language: Language) -> String {
         ("Index database ready.", "База индекса готова."),
         ("Cannot open RustSearch index", "Не удалось открыть индекс RustSearch"),
         ("Search worker unavailable. Restart RustSearch.", "Поиск недоступен. Перезапустите RustSearch."),
+        ("Cannot save language preference", "Не удалось сохранить язык интерфейса"),
+        ("Cannot save settings", "Не удалось сохранить настройки"),
         ("Building index for", "Индексация диска"),
         ("journal unavailable", "журнал недоступен"),
         ("checkpoint read failed", "ошибка чтения контрольной точки"),
@@ -703,12 +735,11 @@ fn load_language() -> Language {
     }
 }
 
-fn save_language(language: Language) {
+fn save_language(language: Language) -> std::io::Result<()> {
     let path = database_path().with_file_name("language.txt");
+    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
     let value = match language { Language::English => "en", Language::Russian => "ru" };
-    if let Err(error) = std::fs::write(path, value) {
-        eprintln!("Cannot save language: {error}");
-    }
+    std::fs::write(path, value)
 }
 
 fn database_path() -> PathBuf {
