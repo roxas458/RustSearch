@@ -975,56 +975,102 @@ impl IndexStore {
 
     /// Remove one volume's rows before a required full rebuild.
     pub fn clear_volume(&self, volume_id: u64) -> io::Result<()> {
-        let write = self.db.begin_write().map_err(db_error)?;
+        const BATCH_SIZE: usize = 4_096;
+        let lower = Self::key128(volume_id, 0);
+        let upper = Self::key128(volume_id, u128::MAX);
+
+        // Invalidate the cursor first. If the process stops during cleanup,
+        // the next synchronization pass will safely restart the volume scan.
         {
-            let mut entries = write.open_table(MIGRATED).map_err(db_error)?;
-            let mut names = write.open_table(MIGRATED_NAMES).map_err(db_error)?;
-            let mut grams = write.open_table(MIGRATED_GRAMS).map_err(db_error)?;
-            let mut parents = write.open_table(UNIFIED_PARENTS).map_err(db_error)?;
-            let mut tombstones = write.open_table(UNIFIED_TOMBSTONES).map_err(db_error)?;
-            let lower = Self::key128(volume_id, 0);
-            let upper = Self::key128(volume_id, u128::MAX);
-            loop {
+            let write = self.db.begin_write().map_err(db_error)?;
+            {
+                let mut cursors = write.open_table(UNIFIED_CHECKPOINTS).map_err(db_error)?;
+                cursors.remove(volume_id.to_be_bytes().as_slice()).map_err(db_error)?;
+            }
+            write.commit().map_err(db_error)?;
+        }
+
+        // Delete indexed rows and all their secondary postings in bounded
+        // transactions. A full-volume reset must not retain millions of
+        // dirty B-tree pages in one write transaction.
+        loop {
+            let write = self.db.begin_write().map_err(db_error)?;
+            let batch = {
+                let mut entries = write.open_table(MIGRATED).map_err(db_error)?;
+                let mut names = write.open_table(MIGRATED_NAMES).map_err(db_error)?;
+                let mut grams = write.open_table(MIGRATED_GRAMS).map_err(db_error)?;
+                let mut parents = write.open_table(UNIFIED_PARENTS).map_err(db_error)?;
                 let batch = entries.range(lower.as_slice()..=upper.as_slice()).map_err(db_error)?
-                    .take(4096).map(|item| item.map(|(k,v)| (k.value().to_vec(),v.value().to_vec())).map_err(db_error))
+                    .take(BATCH_SIZE)
+                    .map(|item| item.map(|(key, value)| (key.value().to_vec(), value.value().to_vec())).map_err(db_error))
                     .collect::<io::Result<Vec<_>>>()?;
-                if batch.is_empty() { break; }
-                for (key,row) in batch {
+                for (key, row) in &batch {
+                    if key.len() != 24 {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid unified entry key"));
+                    }
                     let frn = u128::from_be_bytes(key[8..].try_into().unwrap());
-                    let entry = UnifiedEntry::decode(volume_id,frn,&row)?;
+                    let entry = UnifiedEntry::decode(volume_id, frn, row)?;
                     let posting = |name: &str| {
-                        let mut p = name.to_lowercase().into_bytes();
-                        p.push(0); p.extend_from_slice(&key); p
+                        let mut value = name.to_lowercase().into_bytes();
+                        value.push(0);
+                        value.extend_from_slice(key);
+                        value
                     };
                     names.remove(posting(&entry.name).as_slice()).map_err(db_error)?;
                     for gram in Self::grams(&entry.name) {
                         grams.remove(posting(&gram).as_slice()).map_err(db_error)?;
                     }
-                    let mut parent = Self::key128(volume_id,entry.parent_file_reference_number).to_vec();
+                    let mut parent = Self::key128(volume_id, entry.parent_file_reference_number).to_vec();
                     parent.extend_from_slice(&frn.to_be_bytes());
                     parents.remove(parent.as_slice()).map_err(db_error)?;
                     entries.remove(key.as_slice()).map_err(db_error)?;
                 }
+                batch
+            };
+            if batch.is_empty() {
+                drop(write);
+                break;
             }
-            loop {
-                let batch = tombstones.range(lower.as_slice()..=upper.as_slice()).map_err(db_error)?
-                    .take(4096).map(|item| item.map(|(k,_)| k.value().to_vec()).map_err(db_error))
-                    .collect::<io::Result<Vec<_>>>()?;
-                if batch.is_empty() { break; }
-                for key in batch { tombstones.remove(key.as_slice()).map_err(db_error)?; }
-            }
-            let mut extents = write.open_table(EXTENTS_128).map_err(db_error)?;
-            loop {
-                let batch = extents.range(lower.as_slice()..=upper.as_slice()).map_err(db_error)?
-                    .take(4096).map(|item| item.map(|(k,_)| k.value().to_vec()).map_err(db_error))
-                    .collect::<io::Result<Vec<_>>>()?;
-                if batch.is_empty() { break; }
-                for key in batch { extents.remove(key.as_slice()).map_err(db_error)?; }
-            }
-            let mut cursors = write.open_table(UNIFIED_CHECKPOINTS).map_err(db_error)?;
-            cursors.remove(volume_id.to_be_bytes().as_slice()).map_err(db_error)?;
+            write.commit().map_err(db_error)?;
         }
-        write.commit().map_err(db_error)?;
+
+        // Tombstones and V4 allocation extents have no filename postings,
+        // so they can be removed in their own small transactions.
+        loop {
+            let write = self.db.begin_write().map_err(db_error)?;
+            let batch = {
+                let mut table = write.open_table(UNIFIED_TOMBSTONES).map_err(db_error)?;
+                let keys = table.range(lower.as_slice()..=upper.as_slice()).map_err(db_error)?
+                    .take(BATCH_SIZE)
+                    .map(|item| item.map(|(key, _)| key.value().to_vec()).map_err(db_error))
+                    .collect::<io::Result<Vec<_>>>()?;
+                for key in &keys { table.remove(key.as_slice()).map_err(db_error)?; }
+                keys
+            };
+            if batch.is_empty() {
+                drop(write);
+                break;
+            }
+            write.commit().map_err(db_error)?;
+        }
+
+        loop {
+            let write = self.db.begin_write().map_err(db_error)?;
+            let batch = {
+                let mut table = write.open_table(EXTENTS_128).map_err(db_error)?;
+                let keys = table.range(lower.as_slice()..=upper.as_slice()).map_err(db_error)?
+                    .take(BATCH_SIZE)
+                    .map(|item| item.map(|(key, _)| key.value().to_vec()).map_err(db_error))
+                    .collect::<io::Result<Vec<_>>>()?;
+                for key in &keys { table.remove(key.as_slice()).map_err(db_error)?; }
+                keys
+            };
+            if batch.is_empty() {
+                drop(write);
+                break;
+            }
+            write.commit().map_err(db_error)?;
+        }
         Ok(())
     }
 
@@ -1199,6 +1245,37 @@ mod tests {
         }).unwrap();
         assert_eq!(pdf_only.len(), 1);
         assert_eq!(pdf_only[0].name, "one.pdf");
+        drop(index);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn clear_volume_removes_only_the_selected_volume() {
+        let path = temp_path();
+        let _ = fs::remove_file(&path);
+        let index = IndexStore::open(&path).unwrap();
+        let first = UsnRecordV2 {
+            file_reference_number: 10, parent_file_reference_number: 2,
+            usn: 1, timestamp: 0, reason: 0x100, file_attributes: 0,
+            file_name: "volume-one.txt".into(),
+        };
+        let second = UsnRecordV2 {
+            file_reference_number: 20, parent_file_reference_number: 2,
+            usn: 2, timestamp: 0, reason: 0x100, file_attributes: 0,
+            file_name: "volume-two.txt".into(),
+        };
+        index.apply_usn_page(1, &[first], IndexCheckpoint {
+            journal_id: 1, last_usn: 1, next_file_reference_number: 0, mft_complete: true,
+        }).unwrap();
+        index.apply_usn_page(2, &[second], IndexCheckpoint {
+            journal_id: 2, last_usn: 2, next_file_reference_number: 0, mft_complete: true,
+        }).unwrap();
+        index.clear_volume(1).unwrap();
+        let remaining = index.search("volume", 10).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].volume_id, 2);
+        assert!(index.checkpoint(1).unwrap().is_none());
+        assert_eq!(index.checkpoint(2).unwrap().unwrap().last_usn, 2);
         drop(index);
         let _ = fs::remove_file(path);
     }
