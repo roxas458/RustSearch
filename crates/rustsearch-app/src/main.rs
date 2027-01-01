@@ -456,7 +456,7 @@ impl eframe::App for RustSearchApp {
                                 }
                             });
                             let path_label = if full_path.is_empty() {
-                                match self.language { Language::English => "Path is still resolving…", Language::Russian => "Путь ещё определяется…" }
+                                match self.language { Language::English => "Full path unavailable", Language::Russian => "Полный путь недоступен" }
                             } else { full_path.as_str() };
                             let path_response = ui.add_sized([path_width, 26.0], egui::Label::new(egui::RichText::new(path_label).size(14.0)).truncate()).on_hover_text(path_label);
                             path_response.context_menu(|ui| {
