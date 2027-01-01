@@ -25,8 +25,10 @@ All notable changes to RustSearch are recorded here.
 - Merged incremental metadata updates so already-loaded file details do not disappear between worker notifications.
 - Improved error reporting for database-directory creation, UAC refusal, and duplicate application instances.
 - Documented that the current elevated GUI can launch associated applications with elevated privileges; a non-elevated launch broker is still required for safe release readiness.
+- Localized native Windows file-open error dialogs in English and Russian.
 - Removed the potentially incorrect root-level metadata fallback so partial paths cannot display metadata for an unrelated file.
 - Prevented incomplete parent chains from appearing as full paths; name matches remain visible, while open, copy-path, and live metadata actions stay disabled until a path resolves.
+- Added regression coverage for incomplete parent chains, including retaining name matches while returning no guessed path.
 - Corrected the shared directory-path resolver to reject missing parents, cycles, and excessive depth instead of returning partial paths.
 
 ### Documentation
