@@ -15,6 +15,7 @@ const GENERIC_READ: u32 = 0x8000_0000;
 const FILE_SHARE_READ: u32 = 0x0000_0001;
 const FILE_SHARE_WRITE: u32 = 0x0000_0002;
 const OPEN_EXISTING: u32 = 3;
+const DRIVE_REMOVABLE: u32 = 2;
 const DRIVE_FIXED: u32 = 3;
 const ERROR_HANDLE_EOF: i32 = 38;
 
@@ -223,7 +224,8 @@ mod win {
             let letter = char::from(b'A' + index as u8);
             let drive = format!("{letter}:");
             let root = wide(&format!("{drive}\\"));
-            if unsafe { GetDriveTypeW(root.as_ptr()) } != DRIVE_FIXED {
+            let drive_type = unsafe { GetDriveTypeW(root.as_ptr()) };
+            if drive_type != DRIVE_FIXED && drive_type != DRIVE_REMOVABLE {
                 continue;
             }
 
