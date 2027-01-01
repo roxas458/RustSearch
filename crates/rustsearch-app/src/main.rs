@@ -1174,7 +1174,7 @@ fn run_app() -> eframe::Result<()> {
                         size: meta.is_file().then(|| meta.len()),
                         modified: meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|t| t.as_secs()),
                     },
-                    Err(_) => FileDetails { size: None, modified: None },
+                    None => FileDetails { size: None, modified: None },
                 };
                 if metadata_cache.len() >= 4096 && !metadata_cache.contains_key(&key) {
                     if let Some(old) = metadata_cache.keys().next().copied() { metadata_cache.remove(&old); }
