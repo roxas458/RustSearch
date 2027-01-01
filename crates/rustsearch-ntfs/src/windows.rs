@@ -550,7 +550,7 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{discover_volumes, enumerate_mft, enumerate_mft_page, query_journal, read_journal_page, wait_journal_page};
+pub use win::{discover_volumes, enumerate_mft, enumerate_mft_page, enumerate_mft_page_with_buffer, query_journal, read_journal_page, wait_journal_page};
 
 #[cfg(not(windows))]
 pub fn discover_volumes() -> Result<Vec<NtfsVolume>, NtfsError> {
