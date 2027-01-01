@@ -352,19 +352,32 @@ mod win {
         volume: &NtfsVolume,
         checkpoint: EnumerationCheckpoint,
     ) -> Result<(MixedJournalPage, EnumerationCheckpoint, bool), NtfsError> {
+        let mut buffer = vec![0u8; 1024 * 1024];
+        enumerate_mft_page_with_buffer(volume, checkpoint, &mut buffer)
+    }
+
+    /// Reuse a caller-owned buffer across MFT pages to avoid allocating 1 MiB
+    /// for every page during a large initial scan.
+    pub fn enumerate_mft_page_with_buffer(
+        volume: &NtfsVolume,
+        checkpoint: EnumerationCheckpoint,
+        buffer: &mut [u8],
+    ) -> Result<(MixedJournalPage, EnumerationCheckpoint, bool), NtfsError> {
+        if buffer.len() < 8 {
+            return Err(NtfsError::MalformedBuffer);
+        }
         let handle = open_volume(volume)?;
         let request = MftEnumDataV0 {
             start_file_reference_number: checkpoint.next_file_reference_number,
             low_usn: checkpoint.low_usn,
             high_usn: checkpoint.high_usn,
         };
-        let mut buffer = vec![0u8; 1024 * 1024];
         let returned = ioctl(
             &handle,
             FSCTL_ENUM_USN_DATA,
             (&request as *const MftEnumDataV0).cast(),
             std::mem::size_of::<MftEnumDataV0>() as u32,
-            &mut buffer,
+            buffer,
         )?;
         if returned == 0 {
             return Ok((MixedJournalPage::default(), checkpoint, true));
@@ -570,9 +583,20 @@ where
 
 #[cfg(not(windows))]
 pub fn enumerate_mft_page(
-    _volume: &NtfsVolume,
+    volume: &NtfsVolume,
     checkpoint: EnumerationCheckpoint,
 ) -> Result<(MixedJournalPage, EnumerationCheckpoint, bool), NtfsError> {
+    let _ = (volume, checkpoint);
+    Err(NtfsError::UnsupportedPlatform)
+}
+
+#[cfg(not(windows))]
+pub fn enumerate_mft_page_with_buffer(
+    volume: &NtfsVolume,
+    checkpoint: EnumerationCheckpoint,
+    buffer: &mut [u8],
+) -> Result<(MixedJournalPage, EnumerationCheckpoint, bool), NtfsError> {
+    let _ = (volume, checkpoint, buffer);
     Err(NtfsError::UnsupportedPlatform)
 }
 
