@@ -721,8 +721,18 @@ fn open_path_async(path: String) {
                 )
             };
             if (result as isize) <= 32 {
-                let message: Vec<u16> = format!("Windows could not open this item (Shell error {}).\n\n{}", result as isize, path).encode_utf16().chain(Some(0)).collect();
-                let title: Vec<u16> = "RustSearch — Open item".encode_utf16().chain(Some(0)).collect();
+                let (message_text, title_text) = match load_language() {
+                    Language::English => (
+                        format!("Windows could not open this item (Shell error {}).\n\n{}", result as isize, path),
+                        "RustSearch — Open item",
+                    ),
+                    Language::Russian => (
+                        format!("Не удалось открыть объект через Windows Shell (ошибка {}).\n\n{}", result as isize, path),
+                        "RustSearch — Открытие объекта",
+                    ),
+                };
+                let message: Vec<u16> = message_text.encode_utf16().chain(Some(0)).collect();
+                let title: Vec<u16> = title_text.encode_utf16().chain(Some(0)).collect();
                 unsafe {
                     windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
                         std::ptr::null_mut(), message.as_ptr(), title.as_ptr(),
