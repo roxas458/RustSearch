@@ -106,21 +106,31 @@ mod platform {
 
     pub fn extract_path(path: &str) -> Option<Vec<u8>> {
         use std::os::windows::ffi::OsStrExt;
+
+        // Only extract embedded icons from PE executables and .ico files.
+        // Calling SHGetFileInfoW with SHGFI_ICON on arbitrary paths can invoke
+        // third-party Shell handlers; RustSearch may be elevated for NTFS access.
+        let extension = std::path::Path::new(path).extension()?.to_str()?;
+        if !extension.eq_ignore_ascii_case("exe") && !extension.eq_ignore_ascii_case("ico") {
+            return None;
+        }
+
         let wide: Vec<u16> = std::ffi::OsStr::new(path).encode_wide().chain(Some(0)).collect();
         unsafe {
-            // Ask the Windows Shell for the actual icon of this filesystem object.
-            // SHGFI_ICON returns an owned HICON which must be destroyed here.
-            let mut info: SHFILEINFOW = zeroed();
-            let result = SHGetFileInfoW(
-                wide.as_ptr(),
-                0,
-                &mut info,
-                size_of::<SHFILEINFOW>() as u32,
-                0x0000_0100 | 0x0000_0001, // SHGFI_ICON | SHGFI_SMALLICON
-            );
-            if result == 0 || info.hIcon.is_null() { return None; }
-            let pixels = render(info.hIcon);
-            DestroyIcon(info.hIcon);
+            let mut large: HICON = null_mut();
+            let mut small: HICON = null_mut();
+            let count = ExtractIconExW(wide.as_ptr(), 0, &mut large, &mut small, 1);
+            if count == 0 || (large.is_null() && small.is_null()) {
+                if !large.is_null() { DestroyIcon(large); }
+                if !small.is_null() { DestroyIcon(small); }
+                return None;
+            }
+
+            // Prefer the small icon, but always release both returned handles.
+            let selected = if !small.is_null() { small } else { large };
+            let pixels = render(selected);
+            if !small.is_null() { DestroyIcon(small); }
+            if !large.is_null() { DestroyIcon(large); }
             pixels
         }
     }
