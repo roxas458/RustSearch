@@ -30,6 +30,7 @@ enum UiEvent {
     Volumes(HashMap<u64, String>),
     Status(String),
     IndexOpenFailed(String),
+    DatabaseProgress(String, u64, u64),
     IndexChanged,
     IndexCount(u64),
     IndexProgress(String, u64, bool),
@@ -55,6 +56,7 @@ struct RustSearchApp {
     results: Vec<IndexedEntry>,
     details: HashMap<(u64, u128), FileDetails>,
     status: String,
+    database_progress: Option<(String, u64, u64)>,
     progress: HashMap<String, (u64, bool)>,
     index_count: Option<u64>,
     sort_dirty: bool,
@@ -86,6 +88,7 @@ impl RustSearchApp {
             results: Vec::new(),
             details: HashMap::new(),
             status: "Opening local index…".into(),
+            database_progress: None,
             progress: HashMap::new(),
             index_count: None,
             sort_dirty: true,
@@ -150,8 +153,15 @@ impl eframe::App for RustSearchApp {
                     if !self.query.trim().is_empty() { self.pending_search = Some(Instant::now()); }
                 },
                 UiEvent::IndexCount(count) => self.index_count = Some(count),
-                UiEvent::Status(status) => self.status = status,
+                UiEvent::Status(status) => {
+                    if status == "Index database ready." { self.database_progress = None; }
+                    self.status = status;
+                }
+                UiEvent::DatabaseProgress(stage, done, total) => {
+                    self.database_progress = Some((stage, done, total));
+                }
                 UiEvent::IndexOpenFailed(error) => {
+                    self.database_progress = None;
                     self.generation.fetch_add(1, Ordering::AcqRel);
                     self.search_pending = false;
                     self.pending_search = None;
@@ -250,11 +260,24 @@ impl eframe::App for RustSearchApp {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 let status = localized_status(&self.status, self.language);
+                if self.database_progress.is_some() && self.status != "Index database ready." {
+                    ui.spinner();
+                }
                 ui.label(egui::RichText::new(status).size(14.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(egui::RichText::new(match (self.language, self.results.len()) { (Language::Russian, 500) => "500 результатов (достигнут лимит)".to_owned(), (Language::English, 500) => "500 results (limit reached)".to_owned(), (Language::Russian, n) => format!("Результатов: {n}"), (Language::English, n) => format!("Results: {n}") }).small().weak());
                 });
             });
+            if let Some((stage, done, total)) = self.database_progress.as_ref() {
+                let label = localized_status(stage, self.language);
+                if *total > 0 {
+                    let fraction = (*done as f32 / *total as f32).clamp(0.0, 1.0);
+                    ui.add(egui::ProgressBar::new(fraction)
+                        .text(format!("{label}: {done}/{total}")));
+                } else {
+                    ui.label(egui::RichText::new(label).small().weak());
+                }
+            }
             if self.status.contains("Windows error 5:") {
                 ui.label(egui::RichText::new(match self.language {
                     Language::English => "NTFS access denied. Restart RustSearch as administrator.",
@@ -620,6 +643,7 @@ fn localized_status(status: &str, language: Language) -> String {
         ("Index synchronized. Waiting for native NTFS change notifications", "Индекс синхронизирован. Ожидание изменений NTFS"),
         ("index live", "индекс обновлён"),
         ("change records", "записей изменений"),
+        ("No accessible local NTFS volumes found.", "Нет доступных локальных томов NTFS."),
         ("No accessible fixed NTFS volumes found.", "Нет доступных локальных томов NTFS."),
     ];
     let mut result = status.to_owned();
@@ -851,7 +875,7 @@ fn run_indexing(index: Arc<IndexStore>, events: mpsc::Sender<UiEvent>, shutdown:
                         let _ = events.send(UiEvent::IndexChanged);
                     }
                     if found.is_empty() && (!volumes.is_empty() || last_count.is_none()) {
-                        let _ = events.send(UiEvent::Status("No accessible fixed NTFS volumes found.".into()));
+                        let _ = events.send(UiEvent::Status("No accessible local NTFS volumes found.".into()));
                     }
                     progress.retain(|id, _| roots.contains_key(id));
                     volumes = found;
@@ -1017,7 +1041,7 @@ fn run_app() -> eframe::Result<()> {
     let initializer = thread::spawn(move || {
         let progress_events = init_events.clone();
         let result = IndexStore::open_with_progress(&path, move |stage, done, total| {
-            let _ = progress_events.send(UiEvent::Status(format!("{stage}: {done}/{total}")));
+            let _ = progress_events.send(UiEvent::DatabaseProgress(stage.to_owned(), done, total));
         }).map(Arc::new).map_err(|error| format!("Cannot open RustSearch index: {error}"));
         let event = match &result { Ok(_) => UiEvent::Status("Index database ready.".into()), Err(error) => UiEvent::IndexOpenFailed(error.clone()) };
         let _ = init_index.set(result);
@@ -1067,10 +1091,10 @@ fn run_app() -> eframe::Result<()> {
                     }
                 }
                 let metadata_path = std::path::PathBuf::from(&path);
-                let fallback_path = std::path::Path::new(root).join(&entry.name);
+                // Never fall back to root\\filename: an incomplete parent chain
+                // could otherwise return metadata for an unrelated same-named file.
                 let metadata = std::fs::metadata(&metadata_path)
-                    .or_else(|_| std::fs::symlink_metadata(&metadata_path))
-                    .or_else(|_| std::fs::metadata(&fallback_path));
+                    .or_else(|_| std::fs::symlink_metadata(&metadata_path));
                 let detail = match metadata {
                     Ok(meta) => FileDetails {
                         size: meta.is_file().then(|| meta.len()),
