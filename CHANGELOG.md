@@ -6,6 +6,7 @@ All notable changes to RustSearch are recorded here.
 
 ### Improved
 - Added visible progress stages for opening, migrating, validating, and finalizing the local redb index.
+- Changed legacy-index migration to commit fixed-size 5,000-entry batches, bounding transaction size and temporary memory use.
 - Added a database-opening spinner and progress bar for long migration and verification stages.
 - Persisted theme, column widths, and sort preferences shortly after changes, with visible save errors.
 - Added regression checks for file-size/time formatting and case-insensitive search highlighting.
