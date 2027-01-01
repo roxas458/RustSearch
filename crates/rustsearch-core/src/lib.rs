@@ -61,21 +61,24 @@ impl DirectoryIndex {
         let mut parts = Vec::new();
 
         for _ in 0..MAX_DEPTH {
-            if current == 0 { break; }
+            // Zero is the optional sentinel for a volume-root parent.
+            if current == 0 {
+                parts.reverse();
+                return Some(parts.join("\\"));
+            }
             if !visited.insert(current) { return None; }
             let record = self.records.get(&current)?;
             if !record.name.is_empty() { parts.push(record.name.as_str()); }
-            if record.parent_file_reference_number == current { break; }
+            if record.parent_file_reference_number == current {
+                parts.reverse();
+                return Some(parts.join("\\"));
+            }
             current = record.parent_file_reference_number;
         }
 
-        if current != 0 && !self.records.contains_key(&current) {
-            // The final parent may be the NTFS root record, which is not
-            // necessarily emitted in a filtered MFT range.
-            if parts.is_empty() { return None; }
-        }
-        parts.reverse();
-        Some(parts.join("\\"))
+        // Do not return a plausible-looking but incomplete path when the
+        // parent chain is missing or exceeds the supported depth.
+        None
     }
 
     pub fn len(&self) -> usize { self.records.len() }
@@ -122,6 +125,30 @@ mod tests {
         index.insert(DirectoryRecord { file_reference_number: 2, parent_file_reference_number: 1, name: "Users".into(), is_directory: true });
         index.insert(DirectoryRecord { file_reference_number: 3, parent_file_reference_number: 2, name: "notes.txt".into(), is_directory: false });
         assert_eq!(index.resolve_path(3).as_deref(), Some("Users\\notes.txt"));
+    }
+
+    #[test]
+    fn missing_parent_does_not_return_a_partial_path() {
+        let mut index = DirectoryIndex::default();
+        index.insert(DirectoryRecord {
+            file_reference_number: 30,
+            parent_file_reference_number: 999,
+            name: "orphan.txt".into(),
+            is_directory: false,
+        });
+        assert_eq!(index.resolve_path(30), None);
+    }
+
+    #[test]
+    fn resolves_zero_parent_as_volume_root() {
+        let mut index = DirectoryIndex::default();
+        index.insert(DirectoryRecord {
+            file_reference_number: 30,
+            parent_file_reference_number: 0,
+            name: "root-file.txt".into(),
+            is_directory: false,
+        });
+        assert_eq!(index.resolve_path(30).as_deref(), Some("root-file.txt"));
     }
 
     #[test]
