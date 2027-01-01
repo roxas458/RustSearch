@@ -446,7 +446,7 @@ impl eframe::App for RustSearchApp {
                                     if !root.is_empty() { open_path_async(folder.to_string_lossy().into_owned()); }
                                     ui.close_menu();
                                 }
-                                if ui.button(match self.language { Language::English => "Copy full path", Language::Russian => "Копировать путь" }).clicked() {
+                                if ui.add_enabled(!full_path.is_empty(), egui::Button::new(match self.language { Language::English => "Copy full path", Language::Russian => "Копировать путь" })).clicked() {
                                     ui.ctx().copy_text(full_path.clone());
                                     ui.close_menu();
                                 }
@@ -460,7 +460,7 @@ impl eframe::App for RustSearchApp {
                             } else { full_path.as_str() };
                             let path_response = ui.add_sized([path_width, 26.0], egui::Label::new(egui::RichText::new(path_label).size(14.0)).truncate()).on_hover_text(path_label);
                             path_response.context_menu(|ui| {
-                                if ui.button(match self.language { Language::English => "Copy full path", Language::Russian => "Копировать полный путь" }).clicked() {
+                                if ui.add_enabled(!full_path.is_empty(), egui::Button::new(match self.language { Language::English => "Copy full path", Language::Russian => "Копировать полный путь" })).clicked() {
                                     ui.ctx().copy_text(full_path.clone());
                                     ui.close_menu();
                                 }
